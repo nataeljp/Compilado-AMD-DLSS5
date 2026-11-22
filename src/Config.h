@@ -45,12 +45,14 @@ struct Config
     int formatoCor = 0; // formato da cor e da edicao (main.cpp FormatosAgora, Painel kFormatos); 0 = R16G16B16A16_FLOAT
     // denoise do grao da rede, na ideia do NRD/RELAX da NVIDIA; os padroes vem do NRDSettings.h (ver DenoiseHlsl.h)
     bool dnAtivo = false;       // liga e desliga o conjunto sem perder os ajustes
-    float dnRegenForca = 1.f;   // 0 = a edicao crua, 1 = so a filtrada
-    float dnRegenAmplitude = 1.f; // fracao do quadro do jogo no sinal filtrado (albedo = quadro^(1 - a)): 1 = o quadro inteiro, 0 = so a edicao
+    // negativo = automatico (o painel mostra o medido; mexer grava o manual, que prevalece; duplo clique volta ao automatico)
+    int dnAutoVersao = 0;       // 1: os ajustes do denoise ja nasceram automaticos (o que estava gravado antes volta ao automatico uma vez)
+    float dnRegenForca = -1.f;  // 0 = a edicao crua, 1 = so a filtrada; automatico = 1 (a saida da AMD inteira)
+    float dnRegenAmplitude = -1.f; // automatico: o ganho de Wiener do ruido medido no jogo (RayRegen kMede). // fracao do quadro do jogo no sinal filtrado (albedo = quadro^(1 - a)): 1 = o quadro inteiro, 0 = so a edicao. 0,5 medido (JogoTeste, objeto em movimento, 90 q/s, rede 1080): fantasma 0,117 x 0,165 com 1 (sem denoise 0,145), rastro 0,382 x 0,480, cintilacao 0,117 x 0,177
     bool dnRegenProf = true;    // a profundidade do jogo entra no denoiser (sem ela, fixa)
     // os parametros do SDK (RayRegen.h); de inicio, os padroes da AMD
-    float dnRegenParam[6] = {1.f, 1.f, 65504.f, 50.f, 0.f, 0.01f};
-    float dnCas = 0.f;          // CAS na imagem final, depois do denoise (0 = desligado)
+    float dnRegenParam[6] = {-1.f, -1.f, -1.f, -1.f, -1.f, -1.f}; // automatico: os padroes que o SDK informa (ffxQuery)
+    float dnCas = -1.f;         // CAS na imagem final, depois do denoise (0 = desligado); automatico: 1 - (energia de borda depois / antes do filtro)^0,5 (RayRegen kBordas)
     int dnVista = 0;            // visao de depuracao do SDK (so nesta sessao, nao vai para o config): 0 imagem, 1 visao geral, 2 em diante um painel
     int ponte = -1;         // ponte do quadro para a rede: -1 auto (SDR direto, HDR SoftKnee), 0 direto, 1 SoftKnee, 2 ACES,
                             // 3 curva do jogo, 4 luz de cena direta (so o ombro do codificador da NVIDIA)
@@ -62,6 +64,8 @@ struct Config
     float preCor = 0.f;     // antes da rede: saturacao (-1..2)
     CorMatiz matiz;         // depois da rede: saturacao e brilho por matiz
     int modo = 0;           // 0 rede, 1 original, 2 comparacao, 3 so a edicao, 4 movimento
+    bool antesDoFsr = false;        // captura de buffer: a rede edita a cor de render antes do FSR do jogo (o FSR acumula a edicao)
+    bool antesDoFsrEspera = false;  // antes do FSR: o jogo espera a edicao do quadro anterior (sem atraso; a rede pode limitar o FPS)
     bool sincronizaRedeLenta = false; // captura de buffer: o jogo espera a rede mesmo acima de 95 ms por quadro (sem rastro, com input lag)
     int limiteFpsJogo = 0;  // teto de FPS do jogo na captura de buffer e da API (o que sobra de GPU fica para a rede); 0 = sem teto
     int fonte = 0;          // Modo de Rede: 0 captura de video (WGC), 1 captura de buffer (cor sem HUD, profundidade e
@@ -70,16 +74,15 @@ struct Config
     int profundidade = 0;   // blocos da rede grande: 0 = 71, 1 = 68, 2 = 63, 3 = 55, 4 = 47 (residuais pulados); mais rapido
     bool profundidadeAuto = false; // a profundidade segue a velocidade (medido: corta no maximo ~4,7 ms e estraga a imagem)
     int profundidadeMax = 3;      // no automatico, o nivel mais raso permitido
-    int temporalRede = 1;   // historico da propria rede (runtime lmxxf DLSS5_TEMPORAL_MODE): 0 desligado, 1 historico (com as
+    // historico: -1 automatico (o melhor medido: 1; objeto em movimento, rastro/cintilacao: 1 = 0,37/0,10, 2 = 0,56/0,18, 3 = 0,56/0,19, 0 = 0,53/0,19)
+    int ModoHistorico() const { return temporalRede < 0 ? 1 : temporalRede; }
+    int temporalRede = -1;  // historico da propria rede (runtime lmxxf DLSS5_TEMPORAL_MODE): 0 desligado, 1 historico (com as
                             // guias de movimento e profundidade do overlay), 2 baixa freq., 3 realce; vale ao reabrir
     float realceTemporal = 1.f; // forca do modo 3 (0..2)
     // modo 1: escala do peso que a cabeca de historico da rede decide (0..2, teto 0,95 no runtime; 1 = o da rede). 2 =
     // a decisao dela dobrada: nos quadros do TLOU2 com a camera parada, -9% de cintilacao na saida da rede (-5% na
     // edicao), com a regua de movimento igual (sem rastro a mais)
     float forcaHistorico = 2.f;
-    float recorteHistorico = 0.f; // modo 1: recorte do historico pela vizinhanca da saida crua, desvios (0 = sem recorte;
-                                  // sem a resposta atrasada ele so piorava: cintilacao 0,237 -> 0,256, rastro e fantasma
-                                  // tambem, medido no jogo de teste)
     // A decodificacao da NVIDIA (ColorStrength / TransferStrength do runtime) fica em 1: repetia o Tom e a Forca da edicao
     bool reusoVit = true;   // reuso adaptativo do ViT do lmxxf (com perda pequena; vale ao reabrir o programa)
     float divisao = 0.5f;   // posicao da divisao no modo comparacao

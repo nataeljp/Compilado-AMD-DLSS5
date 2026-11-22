@@ -239,7 +239,11 @@ bool Rede::EsperaChegar(DWORD ms)
     return cerca->GetCompletedValue() >= valorJob;
 }
 
-double Rede::MsEmVoo() const { return emVoo && enviadoEm ? double(GetTickCount64() - enviadoEm) : 0.0; }
+// so enquanto a GPU nao terminou: a resposta pronta que ninguem recolheu ainda (jogo pausado, sem quadro novo) nao e rede parada
+double Rede::MsEmVoo() const
+{
+    return emVoo && enviadoEm && cerca->GetCompletedValue() < valorJob ? double(GetTickCount64() - enviadoEm) : 0.0;
+}
 
 void Rede::Descarta()
 {

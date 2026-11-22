@@ -40,6 +40,10 @@ class RayRegen
     Tex* Filtra(ID3D12GraphicsCommandList* c, Descritores& desc, Gpu& gpu, const std::wstring& pasta, Tex& edicao, Tex& orig, UINT luz, float forca, float amplitude, const float* params, int vista, UINT vistaW, UINT vistaH);
     // para o painel: de onde vem a profundidade
     const std::string& Estado() const { return estado; }
+    // os valores automaticos (o painel mostra estes quando o ajuste esta em automatico)
+    float AmpAuto() const { return ampAuto; }
+    float CasAuto() const { return casAuto; }
+    float Padrao(int i) const { return padrao[i]; }
     // a fracao da tela com alguma coisa na profundidade do jogo, medida neste quadro (captura da API); false = nao mediu
     bool PegaCobertura(float& c)
     {
@@ -59,7 +63,19 @@ class RayRegen
     bool Abre(Gpu& gpu, const std::wstring& pasta, UINT w, UINT h, bool comDepuracao);
     void Recursos(ID3D12Device* d, UINT w, UINT h);
     void MedePontos(bool invertidaConhecida);
-    Passe pEntra, pGeo, pBrutos, pNormais, pSai;
+    Passe pEntra, pGeo, pBrutos, pNormais, pSai, pMede, pBordas;
+    Tex somasB; // automatico (CAS): energia de borda antes e depois do filtro, por bloco
+    ComPtr<ID3D12Resource> somasBLeitura;
+    bool somasBGravadas = false;
+    float casAuto = 0.f;
+    void LeBordas();
+    // automatico: o ruido do jogo medido a cada quadro (somas por bloco de 16x16, lidas no quadro seguinte)
+    Tex origAnt, somas;
+    ComPtr<ID3D12Resource> somasLeitura;
+    bool somasGravadas = false, temOrigAnt = false;
+    float ampAuto = 0.5f, ruidoMedido = -1.f;
+    UINT somasW = 0, somasH = 0, pitchSomas = 0;
+    void LeSomas();
     static constexpr UINT kBrutosW = 32, kBrutosH = 18;
     Tex brutos; // RG32F, poucos pontos: a profundidade como o jogo escreveu (Z invertido? so a captura da API precisa) e o Z (a escala da visao de depuracao)
     float zTipico = 0.f, limiteVisao = 0.f, cobertura = 1.f;
@@ -83,7 +99,7 @@ class RayRegen
     void* fnDespacha = nullptr;
     void* fnConfigura = nullptr;
     void* fnConsulta = nullptr;
-    float padrao[kParamsRayRegen] = {}, aplicado[kParamsRayRegen] = {};
+    float padrao[kParamsRayRegen] = {1.f, 1.f, 65504.f, 50.f, 0.f, 0.01f}, aplicado[kParamsRayRegen] = {};
     UINT ctxW = 0, ctxH = 0, indice = 0;
     bool falhou = false, ctxDepura = false, temAnterior = false;
     float ampAplicada = -1.f; // a amplitude do ultimo dispatch (mudou: o historico recomeca)

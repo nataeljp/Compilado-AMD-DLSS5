@@ -99,7 +99,8 @@ float2 Movimento(float2 uv, float zq)
     prof[p] = -zq;
     float2 m = Movimento(uvJ, zq) * float2(escX, escY);
     m = all(isfinite(m)) && all(abs(m) < 2.0 * float(max(w, h))) ? m : 0.0; // o Cyberpunk mandou +-65504 num quadro
-    // o movimento com a variacao da profundidade linear no Z: anterior - atual, no ponto de onde o pixel veio
+    // o movimento com a variacao da profundidade linear no Z: anterior - atual, no ponto de onde o pixel veio (medido 08/11: B = 0 piorou o
+    // fantasma no JogoTeste, 0,176 -> 0,262; sem denoise 0,151)
     const float2 a = (float2(p) + 0.5 + m) / float2(w, h);
     const bool dentro = temAnt && temDist && temDist != 3 && all(a >= 0.0) && all(a <= 1.0);
     movZ[p] = float4(m, dentro ? profAnt.SampleLevel(amostra, a, 0) + zq : 0.0, 0.0);
@@ -175,7 +176,97 @@ RWTexture2D<float4> res : register(u0);
     res[p] = float4(lerp(e.rgb, n, forca), e.a);
 }
 )";
-} // namespace
+
+// automatico (Amplitude): o ruido do quadro do jogo. Ruido muda de um quadro para o outro, textura nao: no pixel cujo movimento cai a ate
+// 0,1 px de um pixel inteiro (sem interpolar: a interpolacao borraria a textura e passaria por ruido) e com a mesma profundidade (sem
+// desoclusao), r = L(atual) - L(anterior) tem variancia 2 s^2. A alta frequencia h = L - media 3x3 tem a textura + 8/9 s^2. A fracao de
+// ruido na alta frequencia, (8/9) s^2 / E[h^2] = (4/9) E[r^2] / E[h^2], e o ganho de Wiener: quanto do quadro vale filtrar. L = Y / (1 + Y)
+const char* kMede = R"(
+cbuffer C : register(b0) { uint w; uint h; uint temAnt; uint p0; };
+Texture2D<float4> orig : register(t0);
+Texture2D<float4> origAnt : register(t1);
+Texture2D<float4> movZ : register(t2);
+Texture2D<float> prof : register(t3);
+Texture2D<float> profAnt : register(t4);
+RWTexture2D<float4> somas : register(u0);
+groupshared float3 gs[256];
+float Lc(float3 c) { const float y = max(dot(c, float3(0.2126, 0.7152, 0.0722)), 0.0); return y / (1.0 + y); }
+float Lp(int2 q) { return Lc(orig.Load(int3(clamp(q, int2(0, 0), int2(w, h) - 1), 0)).rgb); }
+[numthreads(16, 16, 1)] void CSMede(uint2 p : SV_DispatchThreadID, uint gi : SV_GroupIndex, uint2 g : SV_GroupID)
+{
+    float3 s = 0.0;
+    if (temAnt != 0 && p.x < w && p.y < h)
+    {
+        const float2 q = float2(p) + movZ.Load(int3(p, 0)).xy;
+        const int2 qi = int2(round(q));
+        const float zc = -prof.Load(int3(p, 0));
+        if (all(abs(q - float2(qi)) <= 0.1) && all(qi >= 0) && all(qi < int2(w, h)) && zc > 0.0 && zc < 1e5)
+        {
+            const float zp = -profAnt.Load(int3(qi, 0));
+            if (abs(zp - zc) <= 0.02 * zc)
+            {
+                const int2 c = int2(p);
+                float m9 = 0.0;
+                [unroll] for (int j = -1; j <= 1; ++j)
+                    [unroll] for (int i = -1; i <= 1; ++i)
+                        m9 += Lp(c + int2(i, j));
+                const float l = Lp(c), hf = l - m9 / 9.0, r = l - Lc(origAnt.Load(int3(qi, 0)).rgb);
+                s = float3(1.0, r * r, hf * hf);
+            }
+        }
+    }
+    gs[gi] = s;
+    GroupMemoryBarrierWithGroupSync();
+    [unroll] for (uint k = 128; k > 0; k >>= 1)
+    {
+        if (gi < k)
+            gs[gi] += gs[gi + k];
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (gi == 0)
+        somas[g] = float4(gs[0], 0.0);
+}
+)";
+// automatico (CAS): a energia de alta frequencia da imagem com a edicao sem filtro e com a filtrada (h = L - media 3x3, L = Y / (1 + Y)).
+// A razao das amplitudes, sqrt(E[h1^2] / E[h0^2]), e quanto do detalhe o filtro deixou; o CAS devolve o que falta: 1 - ela
+const char* kBordas = KCOMUM R"(
+cbuffer C : register(b0) { uint w; uint h; uint luz; uint p0; };
+Texture2D<float4> orig : register(t0);
+Texture2D<float4> ed : register(t1);
+Texture2D<float4> res : register(t2);
+RWTexture2D<float4> somas : register(u0);
+groupshared float2 gs[256];
+float Lc(float3 c) { const float y = max(dot(c, float3(0.2126, 0.7152, 0.0722)), 0.0); return y / (1.0 + y); }
+float2 L2(int2 q)
+{
+    q = clamp(q, int2(0, 0), int2(w, h) - 1);
+    const float3 o = max(orig.Load(int3(q, 0)).rgb, 0.0), e = ed.Load(int3(q, 0)).rgb, r = res.Load(int3(q, 0)).rgb;
+    return float2(Lc(luz == 0 ? o + e : max(o, PISO) * exp2(e)), Lc(luz == 0 ? o + r : max(o, PISO) * exp2(r)));
+}
+[numthreads(16, 16, 1)] void CSBordas(uint2 p : SV_DispatchThreadID, uint gi : SV_GroupIndex, uint2 g : SV_GroupID)
+{
+    float2 s = 0.0;
+    if (p.x < w && p.y < h)
+    {
+        float2 m = 0.0;
+        [unroll] for (int j = -1; j <= 1; ++j)
+            [unroll] for (int i = -1; i <= 1; ++i)
+                m += L2(int2(p) + int2(i, j));
+        const float2 hf = L2(int2(p)) - m / 9.0;
+        s = hf * hf;
+    }
+    gs[gi] = s;
+    GroupMemoryBarrierWithGroupSync();
+    [unroll] for (uint k = 128; k > 0; k >>= 1)
+    {
+        if (gi < k)
+            gs[gi] += gs[gi + k];
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (gi == 0)
+        somas[g] = float4(gs[0], 0.0, 0.0);
+}
+)";} // namespace
 
 RayRegen::~RayRegen() { Fecha(); }
 
@@ -197,6 +288,8 @@ void RayRegen::Cria(ID3D12Device* d)
     pBrutos.Cria(d, kBrutos, "CSBrutos", 2, 1, 4, "ray regeneration: pontos da profundidade");
     pNormais.Cria(d, kNormais, "CSNormais", 1, 1, 4, "ray regeneration: normais");
     pSai.Cria(d, kSai, "CSSai", 3, 1, 8, "ray regeneration: saida");
+    pMede.Cria(d, kMede, "CSMede", 5, 1, 4, "ray regeneration: ruido do jogo");
+    pBordas.Cria(d, kBordas, "CSBordas", 3, 1, 4, "ray regeneration: energia de borda");
 }
 
 bool RayRegen::Abre(Gpu& gpu, const std::wstring& pasta, UINT w, UINT h, bool comDepuracao)
@@ -267,6 +360,38 @@ void RayRegen::Recursos(ID3D12Device* dev, UINT w, UINT h)
     normais.Cria(dev, w, h, DXGI_FORMAT_R10G10B10A2_UNORM, L"ray regeneration: normais");
     profAnterior.Cria(dev, w, h, DXGI_FORMAT_R32_FLOAT, L"ray regeneration: profundidade anterior");
     movZ.Cria(dev, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, L"ray regeneration: movimento");
+    origAnt.Cria(dev, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, L"ray regeneration: jogo anterior");
+    somasW = (w + 15) / 16, somasH = (h + 15) / 16, pitchSomas = (somasW * 16 + 255) & ~255u;
+    somas.Cria(dev, somasW, somasH, DXGI_FORMAT_R32G32B32A32_FLOAT, L"ray regeneration: somas do ruido");
+    {
+        D3D12_HEAP_PROPERTIES hp{};
+        hp.Type = D3D12_HEAP_TYPE_READBACK;
+        D3D12_RESOURCE_DESC rd{};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        rd.Width = UINT64(pitchSomas) * somasH;
+        rd.Height = 1;
+        rd.DepthOrArraySize = rd.MipLevels = 1;
+        rd.SampleDesc.Count = 1;
+        rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        somasLeitura.Reset();
+        Ck(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&somasLeitura)), "buffer(somas do ruido)");
+    }
+    somasGravadas = temOrigAnt = false;
+    somasB.Cria(dev, somasW, somasH, DXGI_FORMAT_R32G32B32A32_FLOAT, L"ray regeneration: somas da borda");
+    {
+        D3D12_HEAP_PROPERTIES hp{};
+        hp.Type = D3D12_HEAP_TYPE_READBACK;
+        D3D12_RESOURCE_DESC rd{};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        rd.Width = UINT64(pitchSomas) * somasH;
+        rd.Height = 1;
+        rd.DepthOrArraySize = rd.MipLevels = 1;
+        rd.SampleDesc.Count = 1;
+        rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        somasBLeitura.Reset();
+        Ck(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&somasBLeitura)), "buffer(somas da borda)");
+    }
+    somasBGravadas = false;
     if (!brutos.r)
     {
         brutos.Cria(dev, kBrutosW, kBrutosH, DXGI_FORMAT_R32G32_FLOAT, L"ray regeneration: pontos da profundidade");
@@ -416,6 +541,58 @@ void RayRegen::MedePontos(bool invertidaConhecida)
     }
 }
 
+// a medida do quadro anterior (kMede): somas dos blocos -> fracao de ruido -> amplitude automatica (media movel, ~20 quadros)
+void RayRegen::LeSomas()
+{
+    if (!somasGravadas || !somasLeitura)
+        return;
+    somasGravadas = false;
+    void* mp = nullptr;
+    D3D12_RANGE fx{0, SIZE_T(pitchSomas) * somasH};
+    if (FAILED(somasLeitura->Map(0, &fx, &mp)))
+        return;
+    double v = 0, r = 0, hh = 0;
+    for (UINT y = 0; y < somasH; ++y)
+    {
+        const float* l = reinterpret_cast<const float*>(static_cast<const char*>(mp) + size_t(y) * pitchSomas);
+        for (UINT x = 0; x < somasW; ++x)
+            v += l[x * 4], r += l[x * 4 + 1], hh += l[x * 4 + 2];
+    }
+    D3D12_RANGE nada{0, 0};
+    somasLeitura->Unmap(0, &nada);
+    if (v < 0.002 * double(ctxW) * double(ctxH) || hh <= 0.0)
+        return; // poucos pixels comparaveis (giro rapido, corte de cena): fica a ultima
+    ruidoMedido = float(std::clamp(4.0 / 9.0 * r / hh, 0.0, 1.0));
+    ampAuto += (ruidoMedido - ampAuto) * 0.05f;
+    static unsigned vezes = 0;
+    if (vezes++ % 120 == 0)
+        Log("denoise", Fmt("automatico: ruido do jogo %.1f%% da alta frequencia (%.0f pixels comparaveis) -> amplitude %.3f, CAS %.3f", 100.f * ruidoMedido, v, ampAuto, casAuto));
+}
+
+// a energia de borda do quadro anterior (kBordas) -> CAS automatico (media movel, ~20 quadros)
+void RayRegen::LeBordas()
+{
+    if (!somasBGravadas || !somasBLeitura)
+        return;
+    somasBGravadas = false;
+    void* mp = nullptr;
+    D3D12_RANGE fx{0, SIZE_T(pitchSomas) * somasH};
+    if (FAILED(somasBLeitura->Map(0, &fx, &mp)))
+        return;
+    double a0 = 0, a1 = 0;
+    for (UINT y = 0; y < somasH; ++y)
+    {
+        const float* l = reinterpret_cast<const float*>(static_cast<const char*>(mp) + size_t(y) * pitchSomas);
+        for (UINT x = 0; x < somasW; ++x)
+            a0 += l[x * 4], a1 += l[x * 4 + 1];
+    }
+    D3D12_RANGE nada{0, 0};
+    somasBLeitura->Unmap(0, &nada);
+    if (a0 <= 0.0)
+        return;
+    casAuto += (float(std::clamp(1.0 - std::sqrt(a1 / a0), 0.0, 1.0)) - casAuto) * 0.05f;
+}
+
 Tex* RayRegen::Filtra(ID3D12GraphicsCommandList* c, Descritores& desc, Gpu& gpu, const std::wstring& pasta, Tex& edicao, Tex& orig, UINT luz, float forca, float amplitude, const float* params, int vista, UINT vistaW, UINT vistaH)
 {
     comVista = vista > 0;
@@ -445,12 +622,13 @@ Tex* RayRegen::Filtra(ID3D12GraphicsCommandList* c, Descritores& desc, Gpu& gpu,
     }
     // ajuste do painel mudou: o historico acumulado com o ajuste velho segurava o visual antigo (estabilidade 1) e a mudanca so aparecia ao religar.
     // O historico recomeca no dispatch deste quadro (FFX_DENOISER_DISPATCH_RESET): a mudanca aparece na hora
-    const float amp = std::clamp(amplitude, 0.f, 1.f);
-    if (amp != ampAplicada)
-    {
+    LeSomas();
+    LeBordas();
+    const bool ampAutomatica = amplitude < 0.f; // automatico: a amplitude medida (LeSomas) muda devagar e nao recomeca o historico
+    const float amp = ampAutomatica ? ampAuto : std::clamp(amplitude, 0.f, 1.f);
+    if (!ampAutomatica && amp != ampAplicada)
         prepReset = prepReset || ampAplicada >= 0.f;
-        ampAplicada = amp;
-    }
+    ampAplicada = ampAutomatica ? -2.f : amp;
     for (int i = 0; i < kParamsRayRegen; ++i)
     {
         // negativo = o padrao da AMD
@@ -486,14 +664,38 @@ Tex* RayRegen::Filtra(ID3D12GraphicsCommandList* c, Descritores& desc, Gpu& gpu,
         reinterpret_cast<PfnFfxConfigure>(fnConfigura)(&cc, &k.header);
     }
     estado = fonte == 0 ? std::string("denoise sem profundidade") : fonte == 3 ? std::string("faltou a profundidade deste quadro") : std::string();
+    if (ampAutomatica)
+        estado += Fmt("%samplitude automatica %.2f (ruido do jogo: %.0f%% da alta frequencia)", estado.empty() ? "" : ", ", ampAuto, ruidoMedido < 0.f ? 0.f : 100.f * ruidoMedido);
     using Par = std::pair<ID3D12Resource*, DXGI_FORMAT>;
     const UINT gx = (w + 7) / 8, gy = (h + 7) / 8;
     edicao.Para(c, SRV);
     orig.Para(c, SRV);
     sinal.Para(c, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     albedo.Para(c, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    struct { UINT w, h, luz; float amp; } ke{w, h, luz, amp};
-    pEntra.Roda(c, desc, gpu.dev.Get(), {Par{edicao.r.Get(), edicao.fmt}, Par{orig.r.Get(), orig.fmt}}, {Par{sinal.r.Get(), sinal.fmt}, Par{albedo.r.Get(), albedo.fmt}}, &ke, gx, gy);
+    // automatico: o ruido do jogo medido neste quadro (lido no proximo, LeSomas) e o quadro guardado para a proxima medida
+    {
+        somas.Para(c, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        origAnt.Para(c, SRV);
+        struct { UINT w, h, temAnt, p0; } km{w, h, temOrigAnt && !prepReset ? 1u : 0u, 0};
+        pMede.Roda(c, desc, gpu.dev.Get(), {Par{orig.r.Get(), orig.fmt}, Par{origAnt.r.Get(), origAnt.fmt}, Par{movZ.r.Get(), movZ.fmt}, Par{prof.r.Get(), prof.fmt}, Par{profAnterior.r.Get(), profAnterior.fmt}},
+                   {Par{somas.r.Get(), somas.fmt}}, &km, somasW, somasH);
+        somas.Para(c, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        D3D12_TEXTURE_COPY_LOCATION de{}, para{};
+        de.pResource = somas.r.Get();
+        de.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        para.pResource = somasLeitura.Get();
+        para.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        para.PlacedFootprint.Footprint = {DXGI_FORMAT_R32G32B32A32_FLOAT, somasW, somasH, 1, pitchSomas};
+        c->CopyTextureRegion(&para, 0, 0, 0, &de, nullptr);
+        somasGravadas = true;
+        orig.Para(c, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        origAnt.Para(c, D3D12_RESOURCE_STATE_COPY_DEST);
+        c->CopyResource(origAnt.r.Get(), orig.r.Get());
+        origAnt.Para(c, SRV);
+        orig.Para(c, SRV);
+        temOrigAnt = true;
+    }
+    struct { UINT w, h, luz; float amp; } ke{w, h, luz, amp};    pEntra.Roda(c, desc, gpu.dev.Get(), {Par{edicao.r.Get(), edicao.fmt}, Par{orig.r.Get(), orig.fmt}}, {Par{sinal.r.Get(), sinal.fmt}, Par{albedo.r.Get(), albedo.fmt}}, &ke, gx, gy);
     struct { UINT w, h; float tanY; UINT reais; } kn{w, h, prepTan, params[0] > 0.f && fonte != 0 ? 1u : 0u};
     normais.Para(c, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     pNormais.Roda(c, desc, gpu.dev.Get(), {Par{prof.r.Get(), prof.fmt}}, {Par{normais.r.Get(), normais.fmt}}, &kn, gx, gy);
@@ -559,6 +761,21 @@ Tex* RayRegen::Filtra(ID3D12GraphicsCommandList* c, Descritores& desc, Gpu& gpu,
     struct { UINT w, h, luz; float forca, amp; UINT p0, p1, p2; } ks{w, h, luz, std::clamp(forca, 0.f, 1.f), amp, 0, 0, 0};
     pSai.Roda(c, desc, gpu.dev.Get(), {Par{saida.r.Get(), saida.fmt}, Par{orig.r.Get(), orig.fmt}, Par{edicao.r.Get(), edicao.fmt}}, {Par{resultado.r.Get(), resultado.fmt}}, &ks, gx, gy);
     resultado.Para(c, SRV);
+    // automatico (CAS): a energia de borda antes e depois do filtro neste quadro (lida no proximo, LeBordas)
+    {
+        somasB.Para(c, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        struct { UINT w, h, luz, p0; } kb{w, h, luz, 0};
+        pBordas.Roda(c, desc, gpu.dev.Get(), {Par{orig.r.Get(), orig.fmt}, Par{edicao.r.Get(), edicao.fmt}, Par{resultado.r.Get(), resultado.fmt}}, {Par{somasB.r.Get(), somasB.fmt}}, &kb, somasW, somasH);
+        somasB.Para(c, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        D3D12_TEXTURE_COPY_LOCATION de{}, para{};
+        de.pResource = somasB.r.Get();
+        de.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        para.pResource = somasBLeitura.Get();
+        para.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        para.PlacedFootprint.Footprint = {DXGI_FORMAT_R32G32B32A32_FLOAT, somasW, somasH, 1, pitchSomas};
+        c->CopyTextureRegion(&para, 0, 0, 0, &de, nullptr);
+        somasBGravadas = true;
+    }
     return &resultado;
 }
 

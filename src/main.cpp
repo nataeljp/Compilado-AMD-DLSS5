@@ -152,7 +152,7 @@ struct App
         {
             UINT w, h, hdr;
             float nitidez;
-        } k{saida.w, saida.h, hdr ? 1u : 0u, std::clamp(cfg.dnCas, 0.f, 1.f)};
+        } k{saida.w, saida.h, hdr ? 1u : 0u, std::clamp(CasEfetivo(), 0.f, 1.f)};
         pCas.Roda(c, desc, gpu.dev.Get(), {{saida.r.Get(), saida.fmt}}, {{saidaCas.r.Get(), saidaCas.fmt}}, &k, (saida.w + 7) / 8, (saida.h + 7) / 8);
         // o resultado vira a saida: as duas tem o mesmo tamanho, formato e flags (Cria), e quem le a saida pega o recurso a cada quadro
         std::swap(saida.r, saidaCas.r);
@@ -348,10 +348,10 @@ RWTexture2D<float4> saida : register(u0);
         fluxo.Cria(gpu.dev.Get());
         temporal.Cria(gpu.dev.Get());
         EsperaPasses();
-        if (cfg.temporalRede > 0)
+        if (cfg.ModoHistorico() > 0)
         {
             // historico temporal da propria rede (o runtime le o ambiente que copiou ao carregar: tem de vir antes)
-            temporalSessao = std::clamp(cfg.temporalRede, 0, 3);
+            temporalSessao = std::clamp(cfg.ModoHistorico(), 0, 3);
             SetEnvironmentVariableW(L"DLSS5_TEMPORAL_MODE", std::to_wstring(temporalSessao).c_str());
             SetEnvironmentVariableW(L"DLSS5_TEMPORAL_ENHANCE_STRENGTH",
                                     std::to_wstring(std::clamp(cfg.realceTemporal, 0.f, 2.f)).c_str());
@@ -893,6 +893,7 @@ RWTexture2D<float4> saida : register(u0);
             FechaFonte(); // sem batimento o modulo do jogo para de exportar e de somar
             buffer = false;
             alvoBuffer = nullptr;
+            estadoBuffer.clear(); // o estado e da conexao que acabou
             fluxo.Reinicia();
             temporal.Reinicia();
             zeraHistorico = true;
@@ -1288,6 +1289,8 @@ RWTexture2D<float4> saida : register(u0);
     // reconstrucao -> acumulacao -> filtro de bordas. Devolve a edicao filtrada, em SRV
     uint64_t quadroDnEdicao = 0;
     // jogo: o sinal e o quadro pronto (jogo + rede), na resolucao da tela, no lugar da edicao no tamanho da rede
+    // o CAS: o manual, ou o automatico medido (RayRegen kBordas)
+    float CasEfetivo() const { return cfg.dnCas < 0.f ? rayRegen.CasAuto() : cfg.dnCas; }
     Tex* DenoiseEdicao(ID3D12GraphicsCommandList* c, Tex* ed, bool temMov)
     {
         quadroDnEdicao = quadros;
@@ -1295,7 +1298,7 @@ RWTexture2D<float4> saida : register(u0);
             return ed;
         // no painel: 0 imagem, 1 visao geral, 2 em diante os paineis do manual sem o 7 ("Unused")
         const int vistaSdk = cfg.dnVista >= 9 ? cfg.dnVista + 1 : cfg.dnVista;
-        Tex* filtrada = rayRegen.Filtra(c, desc, gpu, pasta, *ed, orig, LuzNaTela(cfg.temporal.luz), cfg.dnRegenForca, cfg.dnRegenAmplitude, cfg.dnRegenParam, vistaSdk, saida.w ? saida.w : ed->w, saida.h ? saida.h : ed->h);
+        Tex* filtrada = rayRegen.Filtra(c, desc, gpu, pasta, *ed, orig, LuzNaTela(cfg.temporal.luz), cfg.dnRegenForca < 0.f ? 1.f : cfg.dnRegenForca, cfg.dnRegenAmplitude, cfg.dnRegenParam, vistaSdk, saida.w ? saida.w : ed->w, saida.h ? saida.h : ed->h);
         return filtrada ? filtrada : ed;
     }
     // o que falta, dito no painel: sem isto o denoise parece funcionar com a profundidade fixa
@@ -1670,8 +1673,9 @@ RWTexture2D<float4> saida : register(u0);
                 redeLenta = true;
             else if (msMedio < 70.0)
                 redeLenta = false;
-            const bool espera = atraso < 0 && (!redeLenta || cfg.sincronizaRedeLenta);
-            fb.Batimento(true, cfg.modo != 1 && redeOk, espera ? 2u : 0u, espera ? 1u : 0u, 0u);
+            // antes do FSR a edicao atrasada nao realimenta a rede (ela ve a cor sem edicao): o jogo so espera se o painel pedir
+            const bool espera = cfg.antesDoFsr ? cfg.antesDoFsrEspera : atraso < 0 && (!redeLenta || cfg.sincronizaRedeLenta);
+            fb.Batimento(true, cfg.modo != 1 && redeOk, espera ? 2u : 0u, espera ? 1u : 0u, 0u, cfg.antesDoFsr);
             // preso a rede lenta: o jogo espera o tempo que ela esta levando, com folga; o teto fica abaixo do 1 s sem batimento
             fb.DefinePrazo(cfg.sincronizaRedeLenta ? uint32_t(std::clamp(msMedio * 3.0, 100.0, 900.0)) : 100u);
             if (ciclaFormato && quadros && quadros % ciclaFormato == 0)
@@ -2062,7 +2066,7 @@ RWTexture2D<float4> saida : register(u0);
         {
             if (cfg.dnVista > 0)
                 VistaDenoise(c);
-            else if (cfg.dnCas > 0.f)
+            else if (CasEfetivo() > 0.f)
                 CasNaSaida(c);
         }
         // captura de buffer: a edicao (C(saida) - C(cor do jogo)) vai para o slot que o jogo soma no quadro seguinte
@@ -2301,6 +2305,13 @@ RWTexture2D<float4> saida : register(u0);
             redeOk = false;
         }
     }
+    // resposta pronta sem quadro novo para recebe-la (jogo pausado ou em menu, fora de foco, overlay desligado): libera a rede.
+    // E de um quadro velho e nao entra em nenhum; sem isto a rede ficava "em voo" ate o proximo quadro do jogo
+    void RecolheRedeSemQuadro()
+    {
+        if (rede.EmVoo() && rede.Chegou())
+            rede.Descarta();
+    }
     double somaMs = 0, maxMs = 0;
     UINT64 comRedeMarca = 0;
     double fracaoRede = 1;
@@ -2358,7 +2369,11 @@ RWTexture2D<float4> saida : register(u0);
             return;
         EstadoPainel e;
         e.placa = gpu.nome;
-        e.redeOk = redeSolta || (redeOk && rede.Pronta()); // solta pelo desligar nao e falha: volta ao ligar
+        e.redeOk = redeSolta || (redeOk && rede.Pronta());
+        e.dnAmpAuto = rayRegen.AmpAuto();
+        e.dnCasAuto = rayRegen.CasAuto();
+        for (int i = 0; i < 6; ++i)
+            e.dnPadrao[i] = rayRegen.Padrao(i); // solta pelo desligar nao e falha: volta ao ligar
         e.fonte = cfg.fonte;
         e.estadoBuffer = estadoBuffer;
         if (Ligado())
@@ -2387,14 +2402,12 @@ RWTexture2D<float4> saida : register(u0);
                                                          : "Em uso: com o movimento do fluxo óptico.")
                                               : "Ligado, mas o runtime não tem LmxxfNrSetHistoryGuides: o histórico fica "
                                                 "parado (sem movimento). Recompile o runtime deste branch.";
-        if ((cfg.temporalRede == 1) != (temporalSessao == 1))
+        if (cfg.ModoHistorico() != temporalSessao)
             e.historicoRede += (e.historicoRede.empty() ? "" : " ") + std::string("A mudança vale ao reabrir o programa.");
         e.avisoMemoria = emergenciaMemoria;
         if (const double ms = rede.MsEmVoo(); ms > 2000.0)
-            e.avisoMemoria = Fmt("A rede está há %.0f s sem terminar um quadro: falta VRAM (o jogo e o overlay passam da placa e a "
-                                 "rede, que usa toda a memória dela em cada quadro, fica parada na RAM). Use a rede em 1080p ou "
-                                 "menos, ou a rede pequena (vale ao religar).",
-                                 ms / 1000.0) +
+            // so o medido: a GPU ainda nao devolveu a resposta (a memoria de video na RAM esta na linha de cima do painel)
+            e.avisoMemoria = Fmt("A rede está há %.0f s sem terminar um quadro (a GPU ainda não devolveu a resposta).", ms / 1000.0) +
                              (emergenciaMemoria.empty() ? std::string() : " " + emergenciaMemoria);
         e.exe = Utf8(exeAlvo);
         painel.DicaBandeja(Ligado() && !exeAlvo.empty() ? L"DLSS 5 Overlay - " + exeAlvo : L"DLSS 5 Overlay - sem jogo");
@@ -2439,6 +2452,9 @@ RWTexture2D<float4> saida : register(u0);
             Liga(a.ligar);
         if (a.desligar)
             Desliga();
+        if (a.aplicaRede && Ligado())
+            IniciaSessao(); // o tamanho, a rede e os passes do painel valem ja
+
         if (a.zeraHistorico)
         {
             zeraHistorico = true;
@@ -2929,13 +2945,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
     while (rodando)
     {
         MSG m;
-        while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE))
+        static ULONGLONG hotkeyEm[7] = {}; // o ultimo WM_HOTKEY de cada atalho
+        auto atalho = [&](WPARAM id)
         {
-            if (m.message == WM_QUIT)
-                rodando = false;
-            if (m.message == WM_HOTKEY)
-            {
-                switch (m.wParam)
+                switch (id)
                 {
                 case 1:
                     if (app.Ligado())
@@ -2966,9 +2979,45 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
                     app.IniciaGravacao();
                     break;
                 }
+        };
+        while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE))
+        {
+            if (m.message == WM_QUIT)
+                rodando = false;
+            if (m.message == WM_HOTKEY)
+            {
+                hotkeyEm[m.wParam % 7] = GetTickCount64();
+                atalho(m.wParam);
             }
             TranslateMessage(&m);
             DispatchMessageW(&m);
+        }
+        // reserva: o teclado consultado direto. Jogo que registra o teclado por Raw Input com RIDEV_NOHOTKEYS (Pragmata, RE Engine) faz o
+        // Windows nao entregar o WM_HOTKEY: o atalho apertado sem WM_HOTKEY em 150 ms roda por aqui. Com o painel ou o overlay em
+        // primeiro plano o painel ja trata as teclas
+        {
+            static bool antes[6] = {};
+            static ULONGLONG apertouEm[6] = {};
+            const ULONGLONG agora = GetTickCount64();
+            const HWND fg = GetForegroundWindow();
+            const bool nosso = fg && (fg == app.painel.Janela() || fg == app.ov.Janela());
+            const bool mods = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_SHIFT) & 0x8000);
+            for (int i = 0; i < 6; ++i)
+            {
+                const bool baixo = !nosso && mods && (GetAsyncKeyState(int(atalhos[i])) & 0x8000);
+                if (baixo && !antes[i])
+                    apertouEm[i] = agora;
+                antes[i] = baixo;
+                if (apertouEm[i] && agora - apertouEm[i] >= 150)
+                {
+                    if (hotkeyEm[i + 1] + 400 < apertouEm[i])
+                    {
+                        Log("app", Fmt("atalho %d pela consulta do teclado: o jogo nao deixou o Windows entregar o atalho", i + 1));
+                        atalho(WPARAM(i + 1));
+                    }
+                    apertouEm[i] = 0;
+                }
+            }
         }
         if (!rodando)
             break;
@@ -3028,6 +3077,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
             }
         }
         if (!app.Ligado())        {
+            app.RecolheRedeSemQuadro();
             app.ov.Mostra(false);
             if (app.quadrosTeste > 0 && !alvoTitulo.empty())
                 break; // teste sem alvo
@@ -3039,6 +3089,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
         {
             if (!foco)
             {
+                app.RecolheRedeSemQuadro();
                 app.Pausa();
                 MsgWaitForMultipleObjects(0, nullptr, FALSE, 16, QS_ALLINPUT);
                 continue;
@@ -3100,6 +3151,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
                     break;
                 }
             }
+            else
+                app.RecolheRedeSemQuadro();
         }
         catch (const std::exception& e)
         {

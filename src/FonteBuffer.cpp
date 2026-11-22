@@ -77,10 +77,11 @@ void FonteBuffer::DefineDenoise(float reconstrucao, float acumulacao, float reco
     cab->dnEconomia = economia ? 1u : 0u;
 }
 
-void FonteBuffer::Batimento(bool querQuadros, bool aplica, uint32_t espera, uint32_t repete, uint32_t gerado)
+void FonteBuffer::Batimento(bool querQuadros, bool aplica, uint32_t espera, uint32_t repete, uint32_t gerado, bool antesDoFsr)
 {
     if (!cab)
         return;
+    cab->antesDoFsr = antesDoFsr ? 1u : 0u;
     cab->ativo = querQuadros ? 1 : 0;
     cab->aplica = aplica ? 1 : 0;
     cab->espera = evPublica ? espera : 0;

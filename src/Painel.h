@@ -14,6 +14,7 @@ struct EstadoPainel
 {
     std::wstring placa;
     std::wstring alvo;           // titulo da janela capturada ("" = nenhuma)
+    float dnAmpAuto = 0.5f, dnCasAuto = 0.f, dnPadrao[6] = {1.f, 1.f, 65504.f, 50.f, 0.f, 0.01f}; // os valores automaticos do denoise
     std::string exe;             // processo do jogo (dono do perfil); "" sem jogo
     // perfis (bin\perfis\<nome>.json, de todos os jogos), em UTF-8
     std::vector<std::string> perfis;
@@ -44,6 +45,7 @@ struct EstadoPainel
 
 struct AcoesPainel
 {
+    bool aplicaRede = false; // os ajustes de rede (tamanho, rede, passes) valem ja: refaz a sessao sem religar
     HWND ligar = nullptr; // captura esta janela
     bool desligar = false;
     bool sair = false;

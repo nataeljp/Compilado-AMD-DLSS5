@@ -680,20 +680,29 @@ HRESULT ClienteBuffer::CriaResidente(const D3D12_RESOURCE_DESC& rd, D3D12_HEAP_F
 {
     D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
     t.Reset();
-    HRESULT hr = dev->CreateCommittedResource(&hp, fl, &rd, estado, nullptr, IID_PPV_ARGS(&t));
+    HRESULT hr = TesteSemVram() ? E_OUTOFMEMORY : dev->CreateCommittedResource(&hp, fl, &rd, estado, nullptr, IID_PPV_ARGS(&t));
     if (hr == E_OUTOFMEMORY)
     {
-        hr = dev->CreateCommittedResource(&hp, fl | D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT, &rd, estado, nullptr, IID_PPV_ARGS(&t));
-        if (FAILED(hr))
-            return hr;
-        ID3D12Pageable* p = t.Get();
-        hr = dev->MakeResident(1, &p); // volta antes de qualquer lista usar o recurso, como a doc pede
-        if (FAILED(hr))
+        hr = TesteSemVram() >= 2 ? E_OUTOFMEMORY
+                                 : dev->CreateCommittedResource(&hp, fl | D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT, &rd, estado, nullptr, IID_PPV_ARGS(&t));
+        if (SUCCEEDED(hr))
         {
-            t.Reset();
-            return hr;
+            ID3D12Pageable* p = t.Get();
+            hr = dev->MakeResident(1, &p); // volta antes de qualquer lista usar o recurso, como a doc pede
         }
-        ++foraDoOrcamento;
+        if (SUCCEEDED(hr))
+            ++foraDoOrcamento;
+        else
+        {
+            // nem acima do orcamento a VRAM aceitou: na RAM compartilhada (mais lenta), em vez de a captura nao ligar
+            t.Reset();
+            D3D12_HEAP_PROPERTIES ram = HeapDaRam();
+            const HRESULT hrRam = dev->CreateCommittedResource(&ram, fl, &rd, estado, nullptr, IID_PPV_ARGS(&t));
+            if (SUCCEEDED(hrRam))
+                hr = hrRam, ++naRam;
+            else
+                t.Reset();
+        }
     }
     // com nome: numa falha de pagina da GPU o DRED do jogo diz se a memoria e nossa ("Unnamed" nao dizia)
     if (SUCCEEDED(hr))
@@ -787,10 +796,11 @@ bool ClienteBuffer::Garante(const EntradasJogo& e)
                           (!temp || (temp->GetDesc().Width == dc.Width && temp->GetDesc().Height == dc.Height));
     // os formatos que o painel escolheu (so os que o protocolo conhece); mudou: a geracao inteira e refeita e a velha sai da VRAM
     const DXGI_FORMAT f16 = DXGI_FORMAT_R16G16B16A16_FLOAT;
-    const DXGI_FORMAT pedeCor = cab->fmtCorPedido == DXGI_FORMAT_R11G11B10_FLOAT ? DXGI_FORMAT_R11G11B10_FLOAT : f16;
-    const DXGI_FORMAT pedeEd = cab->fmtEdicaoPedido == DXGI_FORMAT_R10G10B10A2_UNORM   ? DXGI_FORMAT_R10G10B10A2_UNORM
-                               : cab->fmtEdicaoPedido == DXGI_FORMAT_R8G8B8A8_SNORM ? DXGI_FORMAT_R8G8B8A8_SNORM
-                                                                                    : f16;
+    const DXGI_FORMAT pedeCor = cab->fmtCorPedido == DXGI_FORMAT_R11G11B10_FLOAT && !corF16 ? DXGI_FORMAT_R11G11B10_FLOAT : f16;
+    // a edicao pedida, descendo os degraus que o jogo recusou (degradaEd): 40 bits (+ edicaoA) -> 32 bits -> 64 bits
+    const DXGI_FORMAT degrausEd[3] = {DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R8G8B8A8_SNORM, f16};
+    const int pedidoEd = cab->fmtEdicaoPedido == DXGI_FORMAT_R10G10B10A2_UNORM ? 0 : cab->fmtEdicaoPedido == DXGI_FORMAT_R8G8B8A8_SNORM ? 1 : 2;
+    const DXGI_FORMAT pedeEd = degrausEd[std::min(pedidoEd + degradaEd, 2)];
     const bool mesmaSaida = geracao && cw == corW && ch == corH && dc.Format == fmtCor && dm.Format == fmtMov &&
                             dp.Format == fmtProf && mesmaCor && pedeCor == fmtCorEx && pedeEd == fmtEdSlot;
     if (mesmaSaida && mw <= movW && mh <= movH && pw <= profW && ph <= profH)
@@ -805,6 +815,7 @@ bool ClienteBuffer::Garante(const EntradasJogo& e)
         return false;
     erroTex.clear();
     foraDoOrcamento = 0;
+    naRam = 0;
     SoltaGeracao();
     dnFalhou = g_compilaDn == 3;
     if (!dnFalhou)
@@ -837,6 +848,14 @@ bool ClienteBuffer::Garante(const EntradasJogo& e)
     for (uint32_t i = 0; ok && i < kSlotsEdicao; ++i)
         ok = CriaTex(edicao[i], UINT(corW), corH, fmtEdSlot, L"edicao", i) &&
              (fmtEdSlot != DXGI_FORMAT_R10G10B10A2_UNORM || CriaTex(edicaoA[i], UINT(corW), corH, DXGI_FORMAT_R8_UNORM, L"edicaoA", i));
+    // formato recusado pelo jogo (nao e falta de memoria): a proxima tentativa (2 s) desce um degrau, em qualquer jogo
+    if (!ok && erroTex.find("(sem memoria") == std::string::npos)
+    {
+        if (erroTex.find("edicao") != std::string::npos && fmtEdSlot != f16)
+            ++degradaEd; // o erro ja sai no registro (erroTex) e o overlay registra o formato da geracao nova
+        else if (erroTex.find(" cor:") != std::string::npos && fmtCorEx != f16)
+            corF16 = true;
+    }
     for (int j = 0; ok && j < 3; ++j)
         for (int i = 0; ok && i < 2; ++i)
         {

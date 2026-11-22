@@ -20,7 +20,7 @@ class FonteBuffer
     DWORD Pid() const { return pid; }
     // a cada volta do laco: o jogo so exporta e aplica com o batimento do overlay; espera e repete = os do Cabecalho (sem
     // atraso: o jogo espera a edicao; quadros repetidos 1..4)
-    void Batimento(bool querQuadros, bool aplica, uint32_t espera, uint32_t repete, uint32_t gerado);
+    void Batimento(bool querQuadros, bool aplica, uint32_t espera, uint32_t repete, uint32_t gerado, bool antesDoFsr = false);
     // quanto o jogo espera a edicao de um quadro, em ms
     void DefinePrazo(uint32_t ms)
     {

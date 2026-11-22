@@ -65,6 +65,10 @@ class ClienteBuffer
     // sem atraso (o overlay liga em cab->espera): chamar ANTES de Quadro, fora do mutex `mx` que protege as outras
     // chamadas. Se o quadro anterior exportou, espera no CPU (ate kPrazoEspera ms) a edicao dele ficar pronta.
     void EsperaEdicao(std::mutex& mx);
+    // formatos que o jogo nao deixou criar ou compartilhar (erro que nao e falta de memoria): a tentativa seguinte desce um degrau,
+    // detectado sozinho em qualquer jogo. Edicao: 40 bits (+ edicaoA) -> 32 bits (distancia no alfa) -> 64 bits; cor: R11G11B10 -> RGBA16F
+    int degradaEd = 0;
+    bool corF16 = false;
     static constexpr DWORD kPrazoEspera = 100; // o minimo: o overlay pede mais quando a rede leva mais (cab->prazoEspera)
     static constexpr uint64_t kQuadrosSuspenso = 60; // depois de 2 estouros seguidos, tantos quadros sem esperar
     static constexpr ULONGLONG kSoltaSemOverlay = 5000; // ms sem o overlay querer quadros ate soltar a memoria de video
@@ -83,6 +87,7 @@ class ClienteBuffer
     const char* ErroDenoise() const { return erroDn.c_str(); } // "" = sem falha
     const char* ErroTexturas() const { return erroTex.c_str(); } // "" = sem falha; a primeira criacao que falhou
     uint32_t ForaDoOrcamento() const { return foraDoOrcamento; } // texturas que so sairam acima do orcamento de VRAM
+    uint32_t NaRam() const { return naRam; }                     // texturas que a VRAM recusou e foram para a RAM compartilhada
     // a lista do ultimo quadro ja foi submetida nesta fila: sinaliza a cerca do jogo (chamar depois do Execute/Present)
     void Submetido(ID3D12CommandQueue* q);
     bool OverlayVivo() const;
@@ -114,6 +119,7 @@ class ClienteBuffer
     void NotaFalha(const char* oque, const wchar_t* qual, HRESULT hr);
     std::string erroTex;
     uint32_t foraDoOrcamento = 0;
+    uint32_t naRam = 0;
     ULONGLONG tentaDeNovoEm = 0; // a criacao falhou: tentar a cada quadro so travaria o jogo
     bool CriaTex(Com<ID3D12Resource>& t, UINT w, UINT h, DXGI_FORMAT f, const wchar_t* qual, uint32_t slot);
     bool CriaCerca(Com<ID3D12Fence>& f, const wchar_t* qual);

@@ -1,3 +1,4 @@
+#include "buffer/Vram.h"
 #include "Comum.h"
 #include <algorithm>
 #include <cstdarg>
@@ -340,8 +341,34 @@ void Tex::Cria(ID3D12Device* d, UINT w_, UINT h_, DXGI_FORMAT f, const wchar_t* 
         Log("memoria", Fmt("%s: %u MB %s", nome ? Utf8(nome).c_str() : "textura", unsigned(bytes >> 20), SUCCEEDED(hrRam) ? "na RAM" : "na VRAM (o driver recusou a RAM)"));
     }
     if (FAILED(hrRam))
-        Ck(d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, estado, nullptr, IID_PPV_ARGS(&r)),
-           "CreateCommittedResource(tex)");
+    {
+        HRESULT hr = dlss5ov::TesteSemVram() ? E_OUTOFMEMORY
+                                             : d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, estado, nullptr, IID_PPV_ARGS(&r));
+        if (hr == E_OUTOFMEMORY)
+        {
+            // VRAM cheia: acima do orcamento (o Windows tira de quem usa menos) e, se nem assim, na RAM compartilhada (mais lenta).
+            // Antes a falha aqui virava excecao e o overlay desligava
+            const char* onde = "acima do orcamento de VRAM";
+            hr = dlss5ov::TesteSemVram() >= 2
+                     ? E_OUTOFMEMORY
+                     : d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT, &rd, estado, nullptr, IID_PPV_ARGS(&r));
+            if (SUCCEEDED(hr))
+            {
+                ID3D12Pageable* p = r.Get();
+                hr = d->MakeResident(1, &p);
+            }
+            if (FAILED(hr))
+            {
+                r.Reset();
+                const D3D12_HEAP_PROPERTIES ram = dlss5ov::HeapDaRam();
+                hr = d->CreateCommittedResource(&ram, D3D12_HEAP_FLAG_NONE, &rd, estado, nullptr, IID_PPV_ARGS(&r));
+                onde = "na RAM compartilhada";
+            }
+            if (SUCCEEDED(hr))
+                Log("memoria", Fmt("%s: %u MB %s (a VRAM recusou)", nome ? Utf8(nome).c_str() : "textura", unsigned(bytes >> 20), onde));
+        }
+        Ck(hr, "CreateCommittedResource(tex)");
+    }
     if (nome)
         r->SetName(nome);
     std::lock_guard<std::mutex> lk(Vivas().mx);

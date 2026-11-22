@@ -28,7 +28,6 @@ ParamsRede Config::Rede() const
     r.detalhe = 1.f;
     r.cor = 1.f;
     r.forcaHistorico = std::clamp(forcaHistorico, 0.f, 2.f);
-    r.recorteHistorico = std::clamp(recorteHistorico, 0.f, 4.f);
     return r;
 }
 
@@ -107,6 +106,8 @@ void Config::Carrega(const std::wstring& arquivo)
     }
     I("fonte", fonte);
     B("sincronizaRedeLenta", sincronizaRedeLenta);
+    B("antesDoFsr", antesDoFsr);
+    B("antesDoFsrEspera", antesDoFsrEspera);
     I("limiteFpsJogo", limiteFpsJogo);
     limiteFpsJogo = limiteFpsJogo < 0 ? 0 : limiteFpsJogo > 240 ? 240 : limiteFpsJogo;
     F("dnCas", dnCas);
@@ -115,7 +116,6 @@ void Config::Carrega(const std::wstring& arquivo)
     F("forca", forca);
     F("dnRegenForca", dnRegenForca);
     F("dnRegenAmplitude", dnRegenAmplitude);
-    dnRegenAmplitude = std::clamp(dnRegenAmplitude, 0.f, 1.f); // acima de 1 o albedo inverte (quadro^negativo): nao e mais forca, e outra conta
     B("dnRegenProf", dnRegenProf);
     F("dnRegenNormais", dnRegenParam[0]);
     F("dnRegenEstabilidade", dnRegenParam[1]);
@@ -123,11 +123,25 @@ void Config::Carrega(const std::wstring& arquivo)
     F("dnRegenRecorte", dnRegenParam[3]);
     F("dnRegenGaussiana", dnRegenParam[4]);
     F("dnRegenOclusao", dnRegenParam[5]);
-    // as faixas do sample da AMD (versoes antigas deixavam passar delas)
-    dnRegenParam[0] = std::clamp(dnRegenParam[0], 0.f, 1.f);
-    dnRegenParam[1] = std::clamp(dnRegenParam[1], 0.f, 1.f);
-    dnRegenParam[4] = std::clamp(dnRegenParam[4], 0.f, 1.f);
-    dnRegenParam[5] = std::clamp(dnRegenParam[5], 0.01f, 0.05f);
+    I("dnAutoVersao", dnAutoVersao);
+    if (dnAutoVersao < 1) // 2026-11-08: os ajustes do denoise passaram a ser automaticos por padrao; o gravado antes volta ao automatico uma vez
+    {
+        dnRegenForca = dnRegenAmplitude = dnCas = -1.f;
+        for (float& p : dnRegenParam)
+            p = -1.f;
+        dnAutoVersao = 1;
+    }
+    // negativo = automatico; o manual fica nas faixas do sample da AMD (acima de 1 a amplitude inverte o albedo)
+    auto faixa = [](float& v, float a, float b) { v = v < 0.f ? -1.f : std::clamp(v, a, b); };
+    faixa(dnRegenForca, 0.f, 1.f);
+    faixa(dnRegenAmplitude, 0.f, 1.f);
+    faixa(dnCas, 0.f, 1.f);
+    faixa(dnRegenParam[0], 0.f, 1.f);
+    faixa(dnRegenParam[1], 0.f, 1.f);
+    faixa(dnRegenParam[2], 0.f, 65504.f);
+    faixa(dnRegenParam[3], 0.f, 100.f);
+    faixa(dnRegenParam[4], 0.f, 1.f);
+    faixa(dnRegenParam[5], 0.01f, 0.05f);
     I("formatoCor", formatoCor);
     formatoCor = formatoCor < 0 || formatoCor > 4 ? 0 : formatoCor;
     B("dnAtivo", dnAtivo);
@@ -148,12 +162,18 @@ void Config::Carrega(const std::wstring& arquivo)
     B("movimento", movimento);
     B("reusoVit", reusoVit);
     I("temporalRede", temporalRede);
+    temporalRede = std::clamp(temporalRede, -1, 3);
+    if (dnAutoVersao < 2) // 2026-11-08: o historico tambem passou a automatico; o 1 gravado (o padrao antigo) vira automatico uma vez
+    {
+        if (temporalRede == 1)
+            temporalRede = -1;
+        dnAutoVersao = 2;
+    }
     I("profundidade", profundidade);
     B("profundidadeAuto", profundidadeAuto);
     I("profundidadeMax", profundidadeMax);
     F("realceTemporal", realceTemporal);
     F("forcaHistoricoRede", forcaHistorico);
-    F("recorteHistoricoRede", recorteHistorico);
     F("divisao", divisao);
     I("fpsMax", fpsMax);
     B("ocultaDeGravacoes", ocultaDeGravacoes);
@@ -181,12 +201,15 @@ std::string Config::Texto() const
     f << "  \"alturaRede\": " << alturaRede << ",\n";
     f << "  \"fonte\": " << fonte << ",\n";
     f << "  \"sincronizaRedeLenta\": " << b(sincronizaRedeLenta) << ",\n";
+    f << "  \"antesDoFsr\": " << b(antesDoFsr) << ",\n";
+    f << "  \"antesDoFsrEspera\": " << b(antesDoFsrEspera) << ",\n";
     f << "  \"limiteFpsJogo\": " << limiteFpsJogo << ",\n";
     f << "  \"dnCas\": " << dnCas << ",\n";
     f << "  \"redePequena\": " << b(redePequena) << ",\n";
     f << "  \"forca\": " << forca << ",\n";
     f << "  \"formatoCor\": " << formatoCor << ",\n";
     f << "  \"dnAtivo\": " << b(dnAtivo) << ",\n";
+    f << "  \"dnAutoVersao\": " << dnAutoVersao << ",\n";
     f << "  \"dnRegenForca\": " << dnRegenForca << ",\n";
     f << "  \"dnRegenAmplitude\": " << dnRegenAmplitude << ",\n";
     f << "  \"dnRegenProf\": " << b(dnRegenProf) << ",\n";
@@ -217,7 +240,6 @@ std::string Config::Texto() const
     f << "  \"profundidadeMax\": " << profundidadeMax << ",\n";
     f << "  \"realceTemporal\": " << realceTemporal << ",\n";
     f << "  \"forcaHistoricoRede\": " << forcaHistorico << ",\n";
-    f << "  \"recorteHistoricoRede\": " << recorteHistorico << ",\n";
     f << "  \"divisao\": " << divisao << ",\n";
     f << "  \"fpsMax\": " << fpsMax << ",\n";
     f << "  \"ocultaDeGravacoes\": " << b(ocultaDeGravacoes) << "\n";

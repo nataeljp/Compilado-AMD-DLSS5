@@ -129,14 +129,29 @@ HRESULT CriaTex12(const D3D12_RESOURCE_DESC& rd, ComPtr<ID3D12Resource>& t)
     if (SUCCEEDED(hr))
         return hr;
     D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
-    hr = g_12.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_SHARED, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&t));
+    hr = dlss5ov::TesteSemVram() ? E_OUTOFMEMORY
+                                 : g_12.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_SHARED, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&t));
     if (hr != E_OUTOFMEMORY)
         return hr;
-    hr = g_12.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_SHARED | D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&t));
-    if (FAILED(hr))
+    hr = dlss5ov::TesteSemVram() >= 2 ? E_OUTOFMEMORY
+                                      : g_12.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_SHARED | D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&t));
+    if (SUCCEEDED(hr))
+    {
+        ID3D12Pageable* p[] = {t.Get()};
+        hr = g_12.dev->MakeResident(1, p);
+    }
+    if (SUCCEEDED(hr))
         return hr;
-    ID3D12Pageable* p[] = {t.Get()};
-    return g_12.dev->MakeResident(1, p);
+    // nem acima do orcamento a VRAM aceitou: na RAM compartilhada (mais lenta), em vez de a captura nao ligar
+    t.Reset();
+    const HRESULT hrRam = g_12.dev->CreateCommittedResource(&ram, D3D12_HEAP_FLAG_SHARED, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&t));
+    static HRESULT ditoSemVram = S_FALSE;
+    if (hrRam != ditoSemVram)
+    {
+        ditoSemVram = hrRam;
+        LogModulo("captura da API: a VRAM recusou a textura (0x%08lx); na RAM compartilhada: 0x%08lx", (unsigned long)hr, (unsigned long)hrRam);
+    }
+    return SUCCEEDED(hrRam) ? hrRam : hr;
 }
 
 void AposentaProf12();

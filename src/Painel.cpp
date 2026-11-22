@@ -1090,6 +1090,19 @@ void Painel::SecaoPerfil(const EstadoPainel& e, AcoesPainel& a, float lc)
     }
 }
 
+// valor < 0 = automatico: o trilho mostra o medido com "(auto)"; mexer grava o valor manual (prevalece); duplo clique volta ao automatico
+static bool DeslizadorAuto(const char* rot, float* v, float medido, float a, float b, const char* fmt, const char* dica)
+{
+    const bool aut = *v < 0.f;
+    float x = aut ? std::clamp(medido, a, b) : *v;
+    char r[96];
+    snprintf(r, sizeof r, aut ? "%s (auto)" : "%s", rot);
+    if (!Deslizador(r, &x, a, b, fmt, dica, -1.f))
+        return false;
+    *v = x < 0.f ? -1.f : x;
+    return true;
+}
+
 AcoesPainel Painel::Quadro(Config& cfg, const EstadoPainel& e)
 {
     AcoesPainel a;
@@ -1280,7 +1293,11 @@ AcoesPainel Painel::Quadro(Config& cfg, const EstadoPainel& e)
                                e.redeW, e.redeH, e.msMedio, 100.0 * e.fracaoRede);
         }
         if (!e.memoria.empty())
+        {
+            ImGui::PushTextWrapPos(0.f);
             ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kTexto2), "%s", e.memoria.c_str());
+            ImGui::PopTextWrapPos();
+        }
         if (!e.redeOk)
             ImGui::TextColored(ImVec4(1, 0.4f, 0.4f, 1), "Rede indisponível: só o quadro original (overlay.jsonl)");
         if (!e.avisoMemoria.empty())
@@ -1351,8 +1368,57 @@ AcoesPainel Painel::Quadro(Config& cfg, const EstadoPainel& e)
             SecaoPerfil(e, a, lc);
         }
 
-        // ---- predefinicoes ----
-        Secao("PREDEFINIÇÕES");
+        Secao("CAPTURA");
+        {
+            const char* fontes[] = {"Captura de vídeo", "Captura de buffer", "Captura da API"};
+            int f = cfg.fonte == 1 || cfg.fonte == 2 ? cfg.fonte : 0;
+            if (Segmentos("fonte", fontes, 3, &f, 32 * g_e))
+                cfg.fonte = f;
+            Dica("Video: como o OBS, qualquer jogo. Buffer: DLL no jogo (DX12 + FSR 3.1 ou mais novo), sem HUD. API: le o quadro apresentado (DX11, DX12 e Vulkan, com ou sem upscaler), com HUD. Buffer e API: anti-cheat recusa.");
+            if (cfg.fonte == 2)
+            {
+                bool camada = e.camadaVulkan;
+                if (Marca("Vulkan (abra o jogo depois de marcar)", &camada,
+                          "Registra uma camada do Vulkan so enquanto o overlay esta aberto: nada vai para a pasta do jogo. Com anti-cheat ativo ela nao carrega."))
+                {
+                    a.camadaMudou = true;
+                    a.camadaValor = camada;
+                }
+            }
+            if (cfg.fonte == 1)
+            {
+                Marca("Rede antes do FSR", &cfg.antesDoFsr,
+                      "A rede edita a cor de render antes do FSR do jogo: o FSR acumula a edicao com os vetores do jogo (menos rastro e cintilacao). A rede ve a imagem sem a propria edicao.");
+                if (cfg.antesDoFsr)
+                    Marca("Esperar a rede (sem atraso)", &cfg.antesDoFsrEspera,
+                          "Desligado (padrao): o jogo nunca espera a rede; o FSR recebe a edicao mais recente. Ligado: cada quadro espera a edicao do anterior (a rede pode limitar o FPS).");
+            }
+            if (cfg.fonte == 1 && !cfg.antesDoFsr)
+                Marca("Prender o jogo à rede lenta", &cfg.sincronizaRedeLenta,
+                      "Rede acima de 95 ms por quadro (4K): desligado, o jogo roda solto e a edicao chega atrasada (rastro); ligado, sem rastro, mas cada quadro leva o tempo da rede (input lag).");
+            if (cfg.fonte == 1 || cfg.fonte == 2)
+            {
+                const std::string& s = e.estadoBuffer;
+                const ImVec4 cor = s.rfind("conectado", 0) == 0     ? ImGui::ColorConvertU32ToFloat4(kVerde)
+                                   : s.rfind("nao conectou", 0) == 0 ? ImVec4(1, 0.45f, 0.4f, 1)
+                                                                     : ImVec4(1, 0.78f, 0.3f, 1);
+                ImGui::PushTextWrapPos(0.f);
+                ImGui::TextColored(cor, "%s", !s.empty()        ? s.c_str()
+                                              : cfg.fonte == 2 ? "Ctrl+Shift+D com o jogo em foco"
+                                                               : "Ctrl+Shift+D com o jogo em foco (FSR ou XeSS ligado no jogo)");
+                ImGui::PopTextWrapPos();
+
+                if (!e.avisoPastaJogo.empty())
+                {
+                    ImGui::PushTextWrapPos(0.f);
+                    ImGui::TextColored(ImVec4(1, 0.78f, 0.3f, 1), "%s", e.avisoPastaJogo.c_str());
+                    ImGui::PopTextWrapPos();
+                }
+            }
+        }
+
+        Secao("REDE: PREDEFINIÇÕES");
+        // ---- predefinicoes da rede ----
         {
             const float b2 = (lc - 8 * g_e) / 2;
             if (Botao("Padrão NVIDIA", b2))
@@ -1368,11 +1434,11 @@ AcoesPainel Painel::Quadro(Config& cfg, const EstadoPainel& e)
                 cfg.dnAtivo = false; // a saida da NVIDIA nao tem filtro extra
                 cfg.ponte = -1;
                 cfg.preLuz = cfg.preSombra = cfg.preCor = 0.f;
-                cfg.alturaRede = 2160; // a rede na resolucao da janela (abaixo da nativa e a maior perda: 1080 num 4K = 32,7 dB)
                 cfg.brancoNits = 0.f;  // branco de papel do Windows: 79 nits num monitor de 240 custava 13 dB em HDR
                 cfg.rede.redeCompleta = true;
                 cfg.rede.passes = 1;
                 cfg.profundidade = 0; // os 71 blocos
+                a.aplicaRede = true; // a rede muda ja, sem religar
                 mc = true;
             }
             Dica("Padroes da NVIDIA (Model A, sem CAS): 45,8 dB em 1080p e 47,4 dB em 4K contra a saida real.");
@@ -1397,13 +1463,101 @@ AcoesPainel Painel::Quadro(Config& cfg, const EstadoPainel& e)
                 mc = true;
             }
             Dica("Imita a foto Zorah do jogo (Model C, ponte Curva do jogo); fica em 24 dB contra a NVIDIA.");
-            if (Botao("Redefinir tudo", lc))
-                a.redefinir = true;
-            Dica("Volta tudo aos padroes de fabrica; nada e gravado ate salvar, sair ou trocar de jogo.");
         }
 
-        // ---- controles globais (os da NVIDIA) ----
-        Secao("CONTROLES GLOBAIS");
+        Secao("REDE: EXECUÇÃO");
+        {
+            const char* redes[] = {"Grande", "Pequena (rápida)"};
+            int ir = cfg.redePequena ? 1 : 0;
+            if (Segmentos("rede", redes, 2, &ir, 32 * g_e))
+                cfg.redePequena = ir == 1;
+            Dica("Grande (71 blocos): fiel a NVIDIA. Pequena (31): 36 dB contra 47 em 4K. Vale ao religar.");
+            const int alturas[] = {540, 600, 720, 900, 1080, 1440, 2160};
+            const char* nomes[] = {"540p", "600p", "720p", "900p", "1080p", "1440p", "2160p (nativa até 4K)"};
+            int ia = 4;
+            for (int i = 0; i < 7; ++i)
+                if (alturas[i] == cfg.alturaRede)
+                    ia = i;
+            ImGui::SetNextItemWidth(lc);
+            if (ImGui::Combo("##altura", &ia, nomes, 7))
+                cfg.alturaRede = alturas[ia];
+            Dica("Menor = mais rapido; a da janela (ate 2160) e a mais fiel. Vale ao religar (prende VRAM).");
+            ImGui::BeginDisabled(cfg.redePequena);
+            Marca("Rede completa (71 blocos)", &cfg.rede.redeCompleta,
+                  "Desligado pula 3 blocos (42, 43, 46): ~1 ms mais rapido. So na rede grande.");
+            ImGui::EndDisabled();
+            DeslizadorInt("Passes", &cfg.rede.passes, 1, 3, "%d",
+                          "Passes da rede por resposta (1 = normal); mais = mais forte e mais caro. Vale ao religar.", 1.f);
+            if (!e.alvo.empty() && (cfg.redePequena != e.pequenaSessao || cfg.alturaRede != e.alturaSessao ||
+                                    cfg.rede.passes != e.passesSessao ||
+                                    cfg.rede.redeCompleta != e.completaSessao))
+            {
+                ImGui::PushTextWrapPos(0.f);
+                ImGui::TextColored(ImVec4(1, 0.78f, 0.3f, 1),
+                                   "Em uso: rede %s, %dp, %d passe(s)%s. As mudanças de rede, tamanho e passes valem ao "
+                                   "religar (Ctrl+Shift+D duas vezes).",
+                                   e.pequenaSessao ? "pequena" : "grande", e.alturaSessao, e.passesSessao,
+                                   e.completaSessao ? "" : ", sem os blocos 42/43/46");
+                ImGui::PopTextWrapPos();
+                if (Botao("Aplicar agora", lc))
+                    a.aplicaRede = true;
+            }
+            if (cfg.fonte == 1 || cfg.fonte == 2)
+                DeslizadorInt("Limite de FPS do jogo", &cfg.limiteFpsJogo, 0, 240, "%d",
+                              "Da GPU para a rede: o tempo que o jogo deixa de usar fica para ela (a prioridade de GPU nao muda nada nesta placa, medido). "
+                              "Exemplo em 4K: 30 aqui com a rede em 1440p e 1 passe. Sem atraso a mais na entrada. 0 = sem teto.", 0.f);
+            static const char* const kFormatos[5] = {"R16G16B16A16_FLOAT  ·  HDR e SDR  ·  64 bits",
+                                                     "R11G11B10_FLOAT + R8_UNORM  ·  HDR e SDR  ·  40 bits",
+                                                     "R10G10B10A2_UNORM + R8_UNORM  ·  SDR  ·  40 bits",
+                                                     "R16G16B16A16_UNORM  ·  SDR  ·  64 bits",
+                                                     "R8G8B8A8_UNORM  ·  SDR  ·  32 bits"};
+            cfg.formatoCor = std::clamp(cfg.formatoCor, 0, 4);
+            ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
+            if (ImGui::BeginCombo("##formato", kFormatos[cfg.formatoCor]))
+            {
+                for (int i = 0; i < 5; ++i)
+                    if (ImGui::Selectable(kFormatos[i], i == cfg.formatoCor))
+                        cfg.formatoCor = i;
+                ImGui::EndCombo();
+            }
+            Dica("Formato da cor e da edicao da rede: qualidade contra VRAM. A troca refaz as texturas e solta as velhas. Com menos "
+                 "bits pode aparecer faixa em ceu e gradiente: se aparecer, volte para o de cima. Formato SDR em HDR: a cor fica em "
+                 "R16G16B16A16_FLOAT, porque cortaria o realce.");
+            if (!e.formatoAgora.empty())
+                ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kTexto2), "%s", e.formatoAgora.c_str());
+            if (!e.historicoAtivo)
+                Marca("Reuso adaptativo do ViT (ao reabrir)", &cfg.reusoVit,
+                      "Blocos ViT reusam o calculo se o quadro muda pouco. So sem o historico da rede. Vale ao reabrir.");
+        }
+
+        Secao("REDE: ENTRADA (PONTE HDR)");
+        const char* pontes[] = {"Automatica (SDR direta, HDR SoftKnee)", "Direta", "SoftKnee", "ACES (RRT+ODT, RenoDX)",
+                                "Curva do jogo (luz de cena, SDR)", "Luz direta sem joelho (só captura de buffer)"};
+        int ip = cfg.ponte + 1;
+        ImGui::SetNextItemWidth(lc);
+        if (ImGui::Combo("##ponte", &ip, pontes, 6))
+        {
+            cfg.ponte = ip - 1;
+            mc = true;
+        }
+        Dica("Proxy SDR da rede: 'Curva do jogo' desfaz a filmica; 'Luz direta' so na captura de buffer.");
+        Deslizador("Branco (nits)", &cfg.brancoNits, 0.f, 400.f, cfg.brancoNits > 0.f ? "%.0f" : "Windows",
+                   "Branco de papel do jogo em HDR (0 = o branco SDR do Windows, o certo para a rede).", 0.f);
+
+        Secao("REDE: ENTRADA (LUZES E SOMBRAS)");
+        mc |= Deslizador("Luzes", &cfg.preLuz, 0.f, 8.f, "%.3f",
+                         "Ganho das areas acima do limiar antes da rede (ideia do Shadow-Light-Scattering.fx).", 0.f);
+        mc |= Deslizador("Sombras", &cfg.preSombra, -2.f, 2.f, "%.3f",
+                         "Acima de 0 escurece as areas abaixo do limiar antes da rede; abaixo de 0 levanta.", 0.f);
+        mc |= Deslizador("Limiar luzes", &cfg.preLimiar, 0.05f, 0.95f, "%.3f", "Luma de tela a partir da qual as luzes sobem.", 0.5f);
+        mc |= Deslizador("Limiar sombras", &cfg.preLimiarSombra, 0.02f, 0.6f, "%.3f",
+                         "Luma de tela abaixo da qual as sombras descem.", 0.2f);
+        mc |= Deslizador("Saturação", &cfg.preCor, -1.f, 2.f, "%.3f",
+                         "Saturacao antes da rede: a rede ve e devolve a cena mais (ou menos) colorida.", 0.f);
+
+        // ---- os parametros da NVIDIA ----
+        Secao("REDE: AJUSTES DA NVIDIA");
+
         // as faixas da NVIDIA: fora delas a rede inverte (medido: estrutura acima de 2 e tom acima de 1 clareiam a imagem
         // em vez de reforcar; intensidade acima de 2 tambem)
         mc |= Deslizador("Estrutura", &cfg.ngx.estruturaLocal, -1.f, 2.f, "%.3f",
@@ -1412,7 +1566,6 @@ AcoesPainel Painel::Quadro(Config& cfg, const EstadoPainel& e)
                          "DLSSNR.LocalToneStrength: luz e cor em escala grande e gradacao do modelo (NVIDIA, 0 a 1).", 1.f);
         Deslizador("Intensidade", &cfg.ngx.intensidade, 0.f, 2.f, "%.3f",
                    "DLSSNR.Intensity: quanto da resposta da rede entra; acima de 1 reforca a luz (0 a 2).", 1.f);
-        Deslizador("Força da edição", &cfg.forca, 0.f, 2.f, "%.3f", "Quanto da mudanca da rede entra no quadro (1 = a da rede).", 1.f);
         {
             const char* modelos[] = {"Model A", "Model B", "Model C"};
             if (Segmentos("modelo", modelos, 3, &cfg.ngx.modelo))
@@ -1422,7 +1575,7 @@ AcoesPainel Painel::Quadro(Config& cfg, const EstadoPainel& e)
         }
 
         // ---- pele: a separacao que a propria rede da NVIDIA faz (UseAutoMask) e o ajuste fino dela ----
-        Secao("PELE (NVIDIA)");
+        Secao("REDE: PELE");
         {
             mc |= Marca("Pele separada pela rede", &cfg.ngx.mascara,
                         "DLSSNR.UseAutoMask: canal de pele da rede; desligado, volta ao padrao. Padrao: ligada.");
@@ -1432,23 +1585,73 @@ AcoesPainel Painel::Quadro(Config& cfg, const EstadoPainel& e)
             ImGui::EndDisabled();
         }
 
+        // o que esta em uso hoje: o historico da rede (menos rastro e cintilacao, medido) e o movimento que o guia; o fluxo optico so
+        // na captura de video e da API (a de buffer usa os vetores do FSR do jogo); o reuso do ViT so sem o historico
+        Secao("REDE: HISTÓRICO E MOVIMENTO");
+        {
+            const char* modosHist[] = {"Automático (medido: histórico)", "Desligado", "Histórico", "Baixa frequência", "Realce"};
+            int selHist = std::clamp(cfg.temporalRede, -1, 3) + 1;
+            ImGui::TextUnformatted("Histórico da própria rede (ao reabrir)");
+            ImGui::SetNextItemWidth(lc);
+            if (ImGui::Combo("##histRede", &selHist, modosHist, 5))
+                cfg.temporalRede = selHist - 1;
+            Dica("Medido (objeto em movimento), rastro / cintilacao: historico 0,37 / 0,10; baixa frequencia 0,56 / 0,18; realce 0,56 / 0,19; desligado 0,53 / 0,19. Automatico usa o melhor medido. Vale ao reabrir.");
+            ImGui::BeginDisabled(!e.historicoAtivo);
+            Deslizador("Força do histórico", &cfg.forcaHistorico, 0.f, 2.f, "%.3f",
+                       "Peso da resposta anterior. 2 = padrao, o menor rastro medido (1: rastro 0,43 contra 0,37). Duplo clique volta ao 2.", 2.f);
+            ImGui::EndDisabled();
+            if (!e.historicoRede.empty())
+            {
+                ImGui::PushTextWrapPos(0.f);
+                ImGui::TextDisabled("%s", e.historicoRede.c_str());
+                ImGui::PopTextWrapPos();
+            }
+        }
+
+        if (cfg.fonte == 1)
+            ImGui::TextDisabled("Movimento: os vetores do FSR do proprio jogo (captura de buffer).");
+        else if (Marca("Movimento simulado (fluxo óptico)", &cfg.movimento,
+                       "Vetores de movimento estimados entre quadros capturados (video e API, sem os vetores do jogo); guiam o historico e o denoise."))
+            mc = true;
+
+        Secao("REDE: COMPOSIÇÃO");
+        {
+            const char* luzes[] = {"Linear", "Logarítmica", "Mista"};
+            Segmentos("luz", luzes, 3, &cfg.temporal.luz, 30 * g_e);
+            Dica("Como a luz da rede chega a tela e ao jogo. Mista (padrao): na tela como a logaritmica; no jogo "
+                 "clarear soma (a logaritmica vira grao na borda do cabelo).");
+        }
+        const char* comps[] = {"Crua (resposta - proxy)", "Referencia NVIDIA/RenoDX"};
+        ImGui::TextUnformatted("Modo de composição");
+        ImGui::SetNextItemWidth(lc);
+        ImGui::Combo("##comp", &cfg.temporal.composicao, comps, 2);
+        ImGui::BeginDisabled(cfg.temporal.composicao == 0);
+        Deslizador("Cor", &cfg.temporal.cor, 0.f, 1.f, "%.3f", "0 = cores do jogo na luz da rede, 1 = cores da rede (padrao).", 1.f);
+        Deslizador("Proteção de luz", &cfg.temporal.guarda, 1.f, 16.f, "%.1fx",
+                   "Limita a mudanca de luz por ponto. 16 = desligada (padrao); 2,0 afastou 1,5-2 dB da NVIDIA.", 16.f);
+        ImGui::EndDisabled();
+        Deslizador("Força da edição", &cfg.forca, 0.f, 2.f, "%.3f", "Quanto da mudanca da rede entra no quadro (1 = a da rede).", 1.f);
+
         // ---- denoise: passes do overlay depois da rede, sem tocar nela ----
-        Secao("DENOISE: AMD RAY REGENERATION");
+        Secao("DENOISE (AMD RAY REGENERATION)");
         Marca("Denoise ligado", &cfg.dnAtivo,
               "AMD FSR Ray Regeneration (FidelityFX SDK 2.4), o denoiser de machine learning da AMD. Exige RX 9000 ou mais nova. Desligado nao gasta GPU nem VRAM; os ajustes ficam.", false);
         ImGui::BeginDisabled(!cfg.dnAtivo);
         Marca("Usar a profundidade do jogo", &cfg.dnRegenProf,
               "Buffer: profundidade e FOV do jogo. API: o buffer de profundidade do jogo (DX11 e DX12), com escala relativa; o estado diz se nao foi achada e por que. Video e Vulkan nao tem: fica fixa.");
-        Deslizador("Força", &cfg.dnRegenForca, 0.f, 1.f, "%.3f", "Mistura com a edicao sem filtro. 1 = so a filtrada.", 1.f);
-        Deslizador("Amplitude", &cfg.dnRegenAmplitude, 0.f, 1.f, "%.3f", "Quanto do quadro do jogo entra no filtro (o resto volta como albedo, intacto): 1 = o quadro inteiro (limpa todo o ruido do jogo, a textura junto: equilibre com o CAS); 0 = so a edicao da rede, o ruido do jogo passa.", 1.f);
-        Deslizador("Normais", &cfg.dnRegenParam[0], 0.f, 1.f, "%.3f", "Cross bilateral normal strength: quanto a diferenca de normal segura o filtro nas bordas. Normais calculadas da profundidade; sem profundidade, de frente. 0 = desliga.", 1.f);
-        Deslizador("Estabilidade", &cfg.dnRegenParam[1], 0.f, 1.f, "%.3f", "Stability bias: maior = acumulacao mais estavel e menos responsiva.", 1.f);
-        Deslizador("Radiância máx.", &cfg.dnRegenParam[2], 0.f, 65504.f, "%.0f", "Max radiance: teto do brilho que entra no denoiser.", 65504.f);
-        Deslizador("Recorte", &cfg.dnRegenParam[3], 0.f, 100.f, "%.2f", "Radiance clip std K: desvios permitidos antes de cortar o brilho.", 50.f);
-        Deslizador("Gaussiana", &cfg.dnRegenParam[4], 0.f, 1.f, "%.3f", "Gaussian kernel relaxation: relaxa o nucleo do filtro.", 0.f);
-        Deslizador("Desoclusão", &cfg.dnRegenParam[5], 0.01f, 0.05f, "%.4f", "Disocclusion threshold: diferenca de profundidade que recomeca o historico (nao e oclusao ambiente).", 0.01f);
-        Deslizador("CAS", &cfg.dnCas, 0.f, 1.f, "%.3f",
-                   "Nitidez adaptativa da AMD na imagem final, depois do denoise: devolve o detalhe que o filtro levou e recua onde o contraste ja e alto. 0 = desligado.", 0.f);
+        DeslizadorAuto("Força", &cfg.dnRegenForca, 1.f, 0.f, 1.f, "%.3f", "Mistura com a edicao sem filtro. 1 = so a filtrada. Auto: 1. Duplo clique volta ao automatico.");
+        DeslizadorAuto("Amplitude", &cfg.dnRegenAmplitude, e.dnAmpAuto, 0.f, 1.f, "%.3f", "Quanto do quadro do jogo entra no filtro (o resto volta como albedo, intacto): 1 = o quadro inteiro (limpa todo o ruido do jogo, a textura junto: equilibre com o CAS); 0 = so a edicao da rede, o ruido do jogo passa. Auto: a fracao de ruido medida no jogo (ganho de Wiener). Duplo clique volta ao automatico.");
+        DeslizadorAuto("CAS", &cfg.dnCas, e.dnCasAuto, 0.f, 1.f, "%.3f",
+                   "Nitidez adaptativa da AMD na imagem final, depois do denoise: devolve o detalhe que o filtro levou e recua onde o contraste ja e alto. 0 = desligado. Auto: devolve a fracao de energia de borda que o filtro tirou (medida). Duplo clique volta ao automatico.");
+        ImGui::EndDisabled();
+
+        ImGui::BeginDisabled(!cfg.dnAtivo);
+        DeslizadorAuto("Normais", &cfg.dnRegenParam[0], e.dnPadrao[0], 0.f, 1.f, "%.3f", "Cross bilateral normal strength: quanto a diferenca de normal segura o filtro nas bordas. Normais calculadas da profundidade; sem profundidade, de frente. 0 = desliga. Auto: o padrao do SDK.");
+        DeslizadorAuto("Estabilidade", &cfg.dnRegenParam[1], e.dnPadrao[1], 0.f, 1.f, "%.3f", "Stability bias: maior = acumulacao mais estavel e menos responsiva. Auto: o padrao do SDK.");
+        DeslizadorAuto("Radiância máx.", &cfg.dnRegenParam[2], e.dnPadrao[2], 0.f, 65504.f, "%.0f", "Max radiance: teto do brilho que entra no denoiser. Auto: o padrao do SDK.");
+        DeslizadorAuto("Recorte", &cfg.dnRegenParam[3], e.dnPadrao[3], 0.f, 100.f, "%.2f", "Radiance clip std K: desvios permitidos antes de cortar o brilho. Auto: o padrao do SDK.");
+        DeslizadorAuto("Gaussiana", &cfg.dnRegenParam[4], e.dnPadrao[4], 0.f, 1.f, "%.3f", "Gaussian kernel relaxation: relaxa o nucleo do filtro. Auto: o padrao do SDK.");
+        DeslizadorAuto("Desoclusão", &cfg.dnRegenParam[5], e.dnPadrao[5], 0.01f, 0.05f, "%.4f", "Disocclusion threshold: diferenca de profundidade que recomeca o historico (nao e oclusao ambiente). Auto: o padrao do SDK.");
         {
             const char* vistas[] = {"Imagem final", "Visão geral (AMD)", "Movimento", "Movimento Z", "Profundidade", "Normais", "Confiança do histórico", "UV reprojetado", "Posição reconstruída", "Rede neural: entrada 0", "Rede neural: entrada 1", "Rede neural: entrada 2", "Brilho composto"};
             ImGui::TextUnformatted("Visão de depuração");
@@ -1458,49 +1661,22 @@ AcoesPainel Painel::Quadro(Config& cfg, const EstadoPainel& e)
         }
         ImGui::EndDisabled();
 
-        Secao("MODO DE REDE");
+        Secao("DEPOIS DO DENOISE: COR POR MATIZ");
         {
-            const char* fontes[] = {"Captura de vídeo", "Captura de buffer", "Captura da API"};
-            int f = cfg.fonte == 1 || cfg.fonte == 2 ? cfg.fonte : 0;
-            if (Segmentos("fonte", fontes, 3, &f, 32 * g_e))
-                cfg.fonte = f;
-            Dica("Video: como o OBS, qualquer jogo. Buffer: DLL no jogo (DX12 + FSR 3.1 ou mais novo), sem HUD. API: le o quadro apresentado (DX11, DX12 e Vulkan, com ou sem upscaler), com HUD. Buffer e API: anti-cheat recusa.");
-            if (cfg.fonte == 2)
+            const char* matizes[6] = {"Vermelho", "Amarelo", "Verde", "Ciano", "Azul", "Magenta"};
+            const ImU32 cores[6] = {IM_COL32(232, 72, 72, 255),  IM_COL32(236, 206, 60, 255), IM_COL32(88, 192, 80, 255),
+                                    IM_COL32(60, 202, 216, 255), IM_COL32(72, 124, 238, 255), IM_COL32(212, 82, 204, 255)};
+            for (int i = 0; i < 6; ++i)
             {
-                bool camada = e.camadaVulkan;
-                if (Marca("Vulkan (abra o jogo depois de marcar)", &camada,
-                          "Registra uma camada do Vulkan so enquanto o overlay esta aberto: nada vai para a pasta do jogo. Com anti-cheat ativo ela nao carrega."))
-                {
-                    a.camadaMudou = true;
-                    a.camadaValor = camada;
-                }
+                ImGui::PushID(300 + i);
+                Deslizador((std::string(matizes[i]) + ": saturação").c_str(), &cfg.matiz.sat[i], -1.f, 1.f, "%+.3f",
+                           "Saturacao desta faixa de cor no resultado: -1 = cinza, 0 = igual, +1 = o dobro.", 0.f, cores[i]);
+                Deslizador((std::string(matizes[i]) + ": brilho").c_str(), &cfg.matiz.luz[i], -1.f, 1.f, "%+.3f",
+                           "Brilho desta faixa: -1 apaga, +1 dobra. Cinza e branco nao mudam (pesa a saturacao).", 0.f, cores[i]);
+                ImGui::PopID();
             }
-            if (cfg.fonte == 1)
-                Marca("Prender o jogo à rede lenta", &cfg.sincronizaRedeLenta,
-                      "Rede acima de 95 ms por quadro (4K): desligado, o jogo roda solto e a edicao chega atrasada (rastro); ligado, sem rastro, mas cada quadro leva o tempo da rede (input lag).");
-            if (cfg.fonte == 1 || cfg.fonte == 2)
-                DeslizadorInt("Limite de FPS do jogo", &cfg.limiteFpsJogo, 0, 240, "%d",
-                              "Da GPU para a rede: o tempo que o jogo deixa de usar fica para ela (a prioridade de GPU nao muda nada nesta placa, medido). "
-                              "Exemplo em 4K: 30 aqui com a rede em 1440p e 1 passe. Sem atraso a mais na entrada. 0 = sem teto.", 0.f);
-            if (cfg.fonte == 1 || cfg.fonte == 2)
-            {
-                const std::string& s = e.estadoBuffer;
-                const ImVec4 cor = s.rfind("conectado", 0) == 0     ? ImGui::ColorConvertU32ToFloat4(kVerde)
-                                   : s.rfind("nao conectou", 0) == 0 ? ImVec4(1, 0.45f, 0.4f, 1)
-                                                                     : ImVec4(1, 0.78f, 0.3f, 1);
-                ImGui::PushTextWrapPos(0.f);
-                ImGui::TextColored(cor, "%s", !s.empty()        ? s.c_str()
-                                              : cfg.fonte == 2 ? "Ctrl+Shift+D com o jogo em foco"
-                                                               : "Ctrl+Shift+D com o jogo em foco (FSR ou XeSS ligado no jogo)");
-                ImGui::PopTextWrapPos();
-
-                if (!e.avisoPastaJogo.empty())
-                {
-                    ImGui::PushTextWrapPos(0.f);
-                    ImGui::TextColored(ImVec4(1, 0.78f, 0.3f, 1), "%s", e.avisoPastaJogo.c_str());
-                    ImGui::PopTextWrapPos();
-                }
-            }
+            if (Botao("Zerar cores"))
+                cfg.matiz = CorMatiz{};
         }
 
         Secao("EXIBIÇÃO");
@@ -1514,162 +1690,15 @@ AcoesPainel Painel::Quadro(Config& cfg, const EstadoPainel& e)
                 Deslizador("Divisão", &cfg.divisao, 0.f, 1.f, "%.2f", nullptr, 0.5f);
         }
 
-        // ---- avancado (o resto, recolhido) ----
-        ImGui::Dummy(ImVec2(0, 6 * g_e));
-        ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(0, 0, 0, 0));
-        avancado = ImGui::CollapsingHeader("AVANÇADO", avancado ? ImGuiTreeNodeFlags_DefaultOpen : 0);
-        ImGui::PopStyleColor();
-        if (avancado)
-        {
-            Secao("COMPOSIÇÃO", false);
-            {
-                const char* luzes[] = {"Linear", "Logarítmica", "Mista"};
-                Segmentos("luz", luzes, 3, &cfg.temporal.luz, 30 * g_e);
-                Dica("Como a luz da rede chega a tela e ao jogo. Mista (padrao): na tela como a logaritmica; no jogo "
-                     "clarear soma (a logaritmica vira grao na borda do cabelo).");
-                static const char* const kFormatos[5] = {"R16G16B16A16_FLOAT  ·  HDR e SDR  ·  64 bits",
-                                                         "R11G11B10_FLOAT + R8_UNORM  ·  HDR e SDR  ·  40 bits",
-                                                         "R10G10B10A2_UNORM + R8_UNORM  ·  SDR  ·  40 bits",
-                                                         "R16G16B16A16_UNORM  ·  SDR  ·  64 bits",
-                                                         "R8G8B8A8_UNORM  ·  SDR  ·  32 bits"};
-                cfg.formatoCor = std::clamp(cfg.formatoCor, 0, 4);
-                ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
-                if (ImGui::BeginCombo("##formato", kFormatos[cfg.formatoCor]))
-                {
-                    for (int i = 0; i < 5; ++i)
-                        if (ImGui::Selectable(kFormatos[i], i == cfg.formatoCor))
-                            cfg.formatoCor = i;
-                    ImGui::EndCombo();
-                }
-                Dica("Formato da cor e da edicao da rede: qualidade contra VRAM. A troca refaz as texturas e solta as velhas. Com menos "
-                     "bits pode aparecer faixa em ceu e gradiente: se aparecer, volte para o de cima. Formato SDR em HDR: a cor fica em "
-                     "R16G16B16A16_FLOAT, porque cortaria o realce.");
-                if (!e.formatoAgora.empty())
-                    ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kTexto2), "%s", e.formatoAgora.c_str());
-            }
-            const char* comps[] = {"Crua (resposta - proxy)", "Referencia NVIDIA/RenoDX"};
-            ImGui::SetNextItemWidth(lc);
-            ImGui::Combo("##comp", &cfg.temporal.composicao, comps, 2);
-            ImGui::BeginDisabled(cfg.temporal.composicao == 0);
-            Deslizador("Cor", &cfg.temporal.cor, 0.f, 1.f, "%.3f", "0 = cores do jogo na luz da rede, 1 = cores da rede (padrao).", 1.f);
-            Deslizador("Proteção de luz", &cfg.temporal.guarda, 1.f, 16.f, "%.1fx",
-                       "Limita a mudanca de luz por ponto. 16 = desligada (padrao); 2,0 afastou 1,5-2 dB da NVIDIA.", 16.f);
-            ImGui::EndDisabled();
-
-            Secao("COR POR MATIZ (DEPOIS DA REDE)");
-            {
-                const char* matizes[6] = {"Vermelho", "Amarelo", "Verde", "Ciano", "Azul", "Magenta"};
-                const ImU32 cores[6] = {IM_COL32(232, 72, 72, 255),  IM_COL32(236, 206, 60, 255), IM_COL32(88, 192, 80, 255),
-                                        IM_COL32(60, 202, 216, 255), IM_COL32(72, 124, 238, 255), IM_COL32(212, 82, 204, 255)};
-                for (int i = 0; i < 6; ++i)
-                {
-                    ImGui::PushID(300 + i);
-                    Deslizador((std::string(matizes[i]) + ": saturação").c_str(), &cfg.matiz.sat[i], -1.f, 1.f, "%+.3f",
-                               "Saturacao desta faixa de cor no resultado: -1 = cinza, 0 = igual, +1 = o dobro.", 0.f, cores[i]);
-                    Deslizador((std::string(matizes[i]) + ": brilho").c_str(), &cfg.matiz.luz[i], -1.f, 1.f, "%+.3f",
-                               "Brilho desta faixa: -1 apaga, +1 dobra. Cinza e branco nao mudam (pesa a saturacao).", 0.f, cores[i]);
-                    ImGui::PopID();
-                }
-                if (Botao("Zerar cores"))
-                    cfg.matiz = CorMatiz{};
-            }
-
-            Secao("PONTE HDR -> REDE");
-            const char* pontes[] = {"Automatica (SDR direta, HDR SoftKnee)", "Direta", "SoftKnee", "ACES (RRT+ODT, RenoDX)",
-                                    "Curva do jogo (luz de cena, SDR)", "Luz direta sem joelho (só captura de buffer)"};
-            int ip = cfg.ponte + 1;
-            ImGui::SetNextItemWidth(lc);
-            if (ImGui::Combo("##ponte", &ip, pontes, 6))
-            {
-                cfg.ponte = ip - 1;
-                mc = true;
-            }
-            Dica("Proxy SDR da rede: 'Curva do jogo' desfaz a filmica; 'Luz direta' so na captura de buffer.");
-            Deslizador("Branco (nits)", &cfg.brancoNits, 0.f, 400.f, cfg.brancoNits > 0.f ? "%.0f" : "Windows",
-                       "Branco de papel do jogo em HDR (0 = o branco SDR do Windows, o certo para a rede).", 0.f);
-
-            Secao("ANTES DA REDE: LUZES E SOMBRAS");
-            mc |= Deslizador("Luzes", &cfg.preLuz, 0.f, 8.f, "%.3f",
-                             "Ganho das areas acima do limiar antes da rede (ideia do Shadow-Light-Scattering.fx).", 0.f);
-            mc |= Deslizador("Sombras", &cfg.preSombra, -2.f, 2.f, "%.3f",
-                             "Acima de 0 escurece as areas abaixo do limiar antes da rede; abaixo de 0 levanta.", 0.f);
-            mc |= Deslizador("Limiar luzes", &cfg.preLimiar, 0.05f, 0.95f, "%.3f", "Luma de tela a partir da qual as luzes sobem.", 0.5f);
-            mc |= Deslizador("Limiar sombras", &cfg.preLimiarSombra, 0.02f, 0.6f, "%.3f",
-                             "Luma de tela abaixo da qual as sombras descem.", 0.2f);
-            mc |= Deslizador("Saturação", &cfg.preCor, -1.f, 2.f, "%.3f",
-                             "Saturacao antes da rede: a rede ve e devolve a cena mais (ou menos) colorida.", 0.f);
-
-            Secao("EXECUÇÃO DA REDE");
-            {
-                const char* redes[] = {"Grande", "Pequena (rápida)"};
-                int ir = cfg.redePequena ? 1 : 0;
-                if (Segmentos("rede", redes, 2, &ir, 32 * g_e))
-                    cfg.redePequena = ir == 1;
-                Dica("Grande (71 blocos): fiel a NVIDIA. Pequena (31): 36 dB contra 47 em 4K. Vale ao religar.");
-                const int alturas[] = {540, 600, 720, 900, 1080, 1440, 2160};
-                const char* nomes[] = {"540p", "600p", "720p", "900p", "1080p", "1440p", "2160p (nativa até 4K)"};
-                int ia = 4;
-                for (int i = 0; i < 7; ++i)
-                    if (alturas[i] == cfg.alturaRede)
-                        ia = i;
-                ImGui::SetNextItemWidth(lc);
-                if (ImGui::Combo("##altura", &ia, nomes, 7))
-                    cfg.alturaRede = alturas[ia];
-                Dica("Menor = mais rapido; a da janela (ate 2160) e a mais fiel. Vale ao religar (prende VRAM).");
-                ImGui::BeginDisabled(cfg.redePequena);
-                Marca("Rede completa (71 blocos)", &cfg.rede.redeCompleta,
-                      "Desligado pula 3 blocos (42, 43, 46): ~1 ms mais rapido. So na rede grande.");
-                ImGui::EndDisabled();
-                DeslizadorInt("Passes", &cfg.rede.passes, 1, 3, "%d",
-                              "Passes da rede por resposta (1 = normal); mais = mais forte e mais caro. Vale ao religar.", 1.f);
-                if (!e.alvo.empty() && (cfg.redePequena != e.pequenaSessao || cfg.alturaRede != e.alturaSessao ||
-                                        cfg.rede.passes != e.passesSessao ||
-                                        cfg.rede.redeCompleta != e.completaSessao))
-                {
-                    ImGui::PushTextWrapPos(0.f);
-                    ImGui::TextColored(ImVec4(1, 0.78f, 0.3f, 1),
-                                       "Em uso: rede %s, %dp, %d passe(s)%s. As mudanças de rede, tamanho e passes valem ao "
-                                       "religar (Ctrl+Shift+D duas vezes).",
-                                       e.pequenaSessao ? "pequena" : "grande", e.alturaSessao, e.passesSessao,
-                                       e.completaSessao ? "" : ", sem os blocos 42/43/46");
-                    ImGui::PopTextWrapPos();
-                }
-            }
-
-            Secao("MOVIMENTO");
-            if (Marca("Movimento simulado (fluxo óptico)", &cfg.movimento,
-                      "Vetores de movimento estimados entre quadros capturados (sem buffer); guiam o historico."))
-                mc = true;
-            ImGui::BeginDisabled(e.historicoAtivo);
-            Marca("Reuso adaptativo do ViT (ao reabrir)", &cfg.reusoVit,
-                  "Blocos ViT reusam o calculo se o quadro muda pouco. Vale ao reabrir; nao vai com historico.");
-            ImGui::EndDisabled();
-            {
-                bool hist = cfg.temporalRede == 1;
-                if (Marca("Histórico da própria rede (ao reabrir)", &hist,
-                          "Reusa a resposta anterior da rede pelo movimento. Vale ao reabrir; exige runtime compilado."))
-                    cfg.temporalRede = hist ? 1 : 0;
-                ImGui::BeginDisabled(!e.historicoAtivo);
-                Deslizador("Força do histórico", &cfg.forcaHistorico, 0.f, 2.f, "%.3f",
-                           "Peso da resposta anterior: 2 = padrao (-9% de cintilacao); 1 = o da rede; 0 = sem historico.", 2.f);
-                Deslizador("Limite do histórico", &cfg.recorteHistorico, 0.f, 4.f, "%.2f",
-                           "Nosso (nao NVIDIA): limita o historico a faixa da saida atual; 0 = sem limite (padrao).", 0.f);
-                ImGui::EndDisabled();
-                if (!e.historicoRede.empty())
-                {
-                    ImGui::PushTextWrapPos(0.f);
-                    ImGui::TextDisabled("%s", e.historicoRede.c_str());
-                    ImGui::PopTextWrapPos();
-                }
-            }
-
-            Secao("OVERLAY");
-            DeslizadorInt("FPS máximo", &cfg.fpsMax, 0, 240, "%d", "Teto de quadros processados por segundo (0 = sem teto).",
-                          60.f);
-            if (Marca("Ocultar de prints e gravações", &cfg.ocultaDeGravacoes,
-                      "O overlay fica fora de prints, OBS e da propria Game Bar."))
-                a.ocultaMudou = true;
-        }
+        Secao("OVERLAY");
+        DeslizadorInt("FPS máximo", &cfg.fpsMax, 0, 240, "%d", "Teto de quadros processados por segundo (0 = sem teto).",
+                      60.f);
+        if (Marca("Ocultar de prints e gravações", &cfg.ocultaDeGravacoes,
+                  "O overlay fica fora de prints, OBS e da propria Game Bar."))
+            a.ocultaMudou = true;
+        if (Botao("Redefinir tudo", lc))
+            a.redefinir = true;
+        Dica("Volta tudo aos padroes de fabrica; nada e gravado ate salvar, sair ou trocar de jogo.");
     }
 
     // ---- rodape ----

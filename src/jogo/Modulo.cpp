@@ -459,19 +459,247 @@ void LogResidencia(const char* quando)
 
 // ---- quem e o recurso da falha de pagina ----
 // O jogo nao da nome aos recursos dele, e o DRED so diz o nome. O que a AMD cria ja tem nome ("AMD FSR Replacement BackBuffer"...); o que e nosso tambem ("DLSS5Overlay")
+static inline uint32_t HashPtr(const void* ptr)
+{
+    uint64_t x = reinterpret_cast<uintptr_t>(ptr);
+    x ^= x >> 30;
+    x *= 0xbf58476d1ce4e5b9ULL;
+    x ^= x >> 27;
+    x *= 0x94d049bb133111ebULL;
+    x ^= x >> 31;
+    return static_cast<uint32_t>(x);
+}
+
+struct FlatSetPtr
+{
+    static constexpr size_t kCap = 8192;
+    static constexpr size_t kMask = kCap - 1;
+    void* slots[kCap] = {};
+    size_t count = 0;
+
+    bool Add(void* ptr)
+    {
+        if (!ptr || count >= 4096)
+            return false;
+        size_t idx = HashPtr(ptr) & kMask;
+        while (slots[idx] != nullptr)
+        {
+            if (slots[idx] == ptr)
+                return false;
+            idx = (idx + 1) & kMask;
+        }
+        slots[idx] = ptr;
+        ++count;
+        return true;
+    }
+};
+
+static FlatSetPtr g_vistosNomeia;
+static SRWLOCK g_srwNomeia = SRWLOCK_INIT;
+
 void Nomeia(void* r, const wchar_t* nome)
 {
     if (!r)
         return;
-    static std::mutex mx;
-    static std::unordered_map<void*, bool> vistos;
-    std::lock_guard<std::mutex> lk(mx);
-    if (vistos.size() < 4096 && vistos.emplace(r, true).second)
+    AcquireSRWLockExclusive(&g_srwNomeia);
+    const bool novo = g_vistosNomeia.Add(r);
+    ReleaseSRWLockExclusive(&g_srwNomeia);
+    if (novo)
         static_cast<ID3D12Resource*>(r)->SetName(nome);
+}
+
+// ---- a heap de cada recurso posicionado (CreatePlacedResource) e as heaps fora da VRAM (Evict ate o MakeResident) ----
+// Tabela plana em C puro sem alocacao dinamica de nos nem mutex pesado de SO.
+// A falha de pagina da geracao caiu na cor sem HUD, que nao foi despejada sozinha (o Evict renomeia o que despeja e o DRED mostrou
+// o nome dela): se ela mora numa heap que o jogo despejou, a GPU le pagina invalida. Isto diz, no despacho, se for o caso
+using PfnPosiciona = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, ID3D12Heap*, UINT64, const D3D12_RESOURCE_DESC*, D3D12_RESOURCE_STATES,
+                                                 const D3D12_CLEAR_VALUE*, REFIID, void**);
+PfnPosiciona oPosiciona = nullptr;
+
+struct FlatMapRecursoHeap
+{
+    static constexpr size_t kCap = 524288; // 2^19
+    static constexpr size_t kMask = kCap - 1;
+    struct Entry { void* recurso; void* heap; };
+    Entry* entries = nullptr;
+    size_t count = 0;
+
+    void Garante()
+    {
+        if (!entries)
+            entries = static_cast<Entry*>(VirtualAlloc(nullptr, kCap * sizeof(Entry), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    }
+
+    void Put(void* recurso, void* heap)
+    {
+        if (!recurso || !entries || count >= 400000)
+            return;
+        size_t idx = HashPtr(recurso) & kMask;
+        while (entries[idx].recurso != nullptr)
+        {
+            if (entries[idx].recurso == recurso)
+            {
+                entries[idx].heap = heap;
+                return;
+            }
+            idx = (idx + 1) & kMask;
+        }
+        entries[idx].recurso = recurso;
+        entries[idx].heap = heap;
+        ++count;
+    }
+
+    void* Get(const void* recurso) const
+    {
+        if (!recurso || !entries || count == 0)
+            return nullptr;
+        size_t idx = HashPtr(recurso) & kMask;
+        while (entries[idx].recurso != nullptr)
+        {
+            if (entries[idx].recurso == recurso)
+                return entries[idx].heap;
+            idx = (idx + 1) & kMask;
+        }
+        return nullptr;
+    }
+};
+
+struct FlatMapHeapTimestamp
+{
+    static constexpr size_t kCap = 32768; // 2^15
+    static constexpr size_t kMask = kCap - 1;
+    struct Entry { void* heap; ULONGLONG timestamp; };
+    Entry* entries = nullptr;
+    size_t count = 0;
+
+    void Garante()
+    {
+        if (!entries)
+            entries = static_cast<Entry*>(VirtualAlloc(nullptr, kCap * sizeof(Entry), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    }
+
+    void Put(void* heap, ULONGLONG ts)
+    {
+        if (!heap || !entries || count >= 24000)
+            return;
+        size_t idx = HashPtr(heap) & kMask;
+        while (entries[idx].heap != nullptr)
+        {
+            if (entries[idx].heap == heap)
+            {
+                entries[idx].timestamp = ts;
+                return;
+            }
+            idx = (idx + 1) & kMask;
+        }
+        entries[idx].heap = heap;
+        entries[idx].timestamp = ts;
+        ++count;
+    }
+
+    bool Get(const void* heap, ULONGLONG* outTs) const
+    {
+        if (!heap || !entries || count == 0)
+            return false;
+        size_t idx = HashPtr(heap) & kMask;
+        while (entries[idx].heap != nullptr)
+        {
+            if (entries[idx].heap == heap)
+            {
+                if (outTs)
+                    *outTs = entries[idx].timestamp;
+                return true;
+            }
+            idx = (idx + 1) & kMask;
+        }
+        return false;
+    }
+
+    void Erase(void* heap)
+    {
+        if (!heap || !entries || count == 0)
+            return;
+        size_t i = HashPtr(heap) & kMask;
+        while (entries[i].heap != nullptr)
+        {
+            if (entries[i].heap == heap)
+            {
+                entries[i].heap = nullptr;
+                entries[i].timestamp = 0;
+                --count;
+                // Backshift deletion para preservar sequencia de sondagem linear
+                size_t j = i;
+                while (true)
+                {
+                    j = (j + 1) & kMask;
+                    if (entries[j].heap == nullptr)
+                        break;
+                    size_t k = HashPtr(entries[j].heap) & kMask;
+                    bool move = (i <= j) ? (k <= i || k > j) : (k <= i && k > j);
+                    if (move)
+                    {
+                        entries[i] = entries[j];
+                        entries[j].heap = nullptr;
+                        entries[j].timestamp = 0;
+                        i = j;
+                    }
+                }
+                return;
+            }
+            i = (i + 1) & kMask;
+        }
+    }
+};
+
+static FlatMapRecursoHeap g_heapDe;
+static FlatMapHeapTimestamp g_heapFora;
+static SRWLOCK g_srwHeap = SRWLOCK_INIT;
+
+HRESULT STDMETHODCALLTYPE Posiciona(ID3D12Device* d, ID3D12Heap* h, UINT64 off, const D3D12_RESOURCE_DESC* rd, D3D12_RESOURCE_STATES s,
+                                    const D3D12_CLEAR_VALUE* cv, REFIID iid, void** out)
+{
+    const HRESULT hr = oPosiciona(d, h, off, rd, s, cv, iid, out);
+    if (SUCCEEDED(hr) && out && *out && h)
+    {
+        AcquireSRWLockExclusive(&g_srwHeap);
+        g_heapDe.Garante();
+        g_heapDe.Put(*out, h);
+        ReleaseSRWLockExclusive(&g_srwHeap);
+    }
+    return hr;
+}
+
+// no despacho da geracao: a entrada dela mora numa heap fora da VRAM?
+void ConfereHeap(const void* r, const char* qual)
+{
+    if (!r)
+        return;
+    AcquireSRWLockShared(&g_srwHeap);
+    void* h = g_heapDe.Get(r);
+    ULONGLONG ts = 0;
+    const bool fora = h && g_heapFora.Get(h, &ts);
+    ReleaseSRWLockShared(&g_srwHeap);
+    if (!fora)
+        return;
+    static ULONGLONG dito = 0;
+    const ULONGLONG agora = GetTickCount64();
+    if (agora - dito < 2000)
+        return;
+    dito = agora;
+    Log("geracao: %s mora numa heap fora da VRAM (o jogo a despejou ha %llu ms): a GPU vai ler pagina invalida", qual,
+        (unsigned long long)(agora - ts));
 }
 
 HRESULT STDMETHODCALLTYPE Residente(ID3D12Device* d, UINT n, ID3D12Pageable* const* p)
 {
+    {
+        AcquireSRWLockExclusive(&g_srwHeap);
+        g_heapFora.Garante();
+        for (UINT i = 0; i < n; ++i)
+            if (p[i])
+                g_heapFora.Erase(p[i]);
+        ReleaseSRWLockExclusive(&g_srwHeap);
+    }
     ++g_res.residente;
     g_res.residenteObj += n;
     for (UINT i = 0; i < n && i < 64; ++i)
@@ -485,6 +713,14 @@ HRESULT STDMETHODCALLTYPE Tira(ID3D12Device* d, UINT n, ID3D12Pageable* const* p
     ++g_res.tira;
     g_res.tiraObj += n;
     g_res.tiraEm = GetTickCount64();
+    {
+        AcquireSRWLockExclusive(&g_srwHeap);
+        g_heapFora.Garante();
+        for (UINT i = 0; i < n; ++i)
+            if (p[i])
+                g_heapFora.Put(p[i], GetTickCount64());
+        ReleaseSRWLockExclusive(&g_srwHeap);
+    }
     for (UINT i = 0; i < n && i < 64; ++i)
         if (p[i])
             p[i]->SetName(L"DLSS5: o jogo tirou da VRAM (Evict)");
@@ -513,6 +749,8 @@ void GanchoResidencia(ID3D12Device* d)
     DetourUpdateThread(GetCurrentThread());
     DetourAttach(reinterpret_cast<PVOID*>(&oResidente), reinterpret_cast<PVOID>(&Residente));
     DetourAttach(reinterpret_cast<PVOID*>(&oTira), reinterpret_cast<PVOID>(&Tira));
+    oPosiciona = reinterpret_cast<PfnPosiciona>(vt[29]); // CreatePlacedResource
+    DetourAttach(reinterpret_cast<PVOID*>(&oPosiciona), reinterpret_cast<PVOID>(&Posiciona));
     if (temFila)
     {
         oTiles = reinterpret_cast<PfnTiles>((*reinterpret_cast<void***>(q.Get()))[8]); // UpdateTileMappings
@@ -566,6 +804,7 @@ ffxReturnCode_t Configura(ffxContext* ctx, const ffxConfigureDescHeader* desc)
         {
             const auto* c = reinterpret_cast<const ConfigFg*>(h);
             Nomeia(c->semHud.resource, L"DLSS5: jogo, sem HUD para a geracao");
+            ConfereHeap(c->semHud.resource, "a cor sem HUD");
             static int dito = -1;
             const int agora = (c->ligada ? 1 : 0) | (c->assincrona ? 2 : 0) | (c->semHud.resource ? 4 : 0);
             if (agora != dito)
@@ -575,7 +814,10 @@ ffxReturnCode_t Configura(ffxContext* ctx, const ffxConfigureDescHeader* desc)
             }
         }
         else if (h->type == kTipoUiFg)
+        {
             Nomeia(reinterpret_cast<const UiFg*>(h)->ui.resource, L"DLSS5: jogo, UI para a geracao");
+            ConfereHeap(reinterpret_cast<const UiFg*>(h)->ui.resource, "a UI");
+        }
     }
     return oConfigura(ctx, desc);
 }
@@ -599,11 +841,153 @@ void NomeiaEntradas(const ffxDispatchDescHeader* desc)
             const auto* p = reinterpret_cast<const PreparaFg*>(h);
             Nomeia(p->prof.resource, L"DLSS5: jogo, profundidade para a geracao");
             Nomeia(p->mov.resource, L"DLSS5: jogo, movimento para a geracao");
+            ConfereHeap(p->prof.resource, "a profundidade");
+            ConfereHeap(p->mov.resource, "o movimento");
         }
+}
+
+// as entradas do quadro para o cliente (cor = a saida do FSR, ou a copia da cor de render no modo antes do FSR)
+static dlss5ov::EntradasJogo Entradas(ffxContext* ctx, const ffxDispatchDescUpscale* u, ID3D12Resource* cor, ID3D12Resource* mov,
+                                      ID3D12Resource* prof)
+{
+    uint32_t flags = 0, maxRenderW = 0, maxRenderH = 0;
+    if (ctx)
+    {
+        auto it = g_flags.find(*ctx);
+        if (it != g_flags.end())
+            flags = it->second;
+        auto im = g_maxRender.find(*ctx);
+        if (im != g_maxRender.end())
+            maxRenderW = im->second.first, maxRenderH = im->second.second;
+    }
+    const bool conhecidas = (flags & 0x80000000u) != 0;
+    dlss5ov::EntradasJogo e;
+    e.cor = cor;
+    e.corEstado = Estado(u->output.state);
+    e.corValidoW = u->upscaleSize.width;
+    e.corValidoH = u->upscaleSize.height;
+    e.mov = mov;
+    e.movEstado = Estado(u->motionVectors.state);
+    e.movEscalaX = u->motionVectorScale.x;
+    e.movEscalaY = u->motionVectorScale.y;
+    const D3D12_RESOURCE_DESC dMov = mov->GetDesc();
+    const bool movSaida = conhecidas ? (flags & FFX_UPSCALE_ENABLE_DISPLAY_RESOLUTION_MOTION_VECTORS) != 0
+                                     : MovNaSaida(u->renderSize.width, u->upscaleSize.width, u->upscaleSize.height, dMov.Width,
+                                                  dMov.Height, prof->GetDesc().Width);
+    e.movEspacoW = movSaida ? u->upscaleSize.width : u->renderSize.width;
+    e.movEspacoH = movSaida ? u->upscaleSize.height : u->renderSize.height;
+    e.movValidoW = e.movEspacoW;
+    e.movValidoH = e.movEspacoH;
+    e.prof = prof;
+    e.profEstado = Estado(u->depth.state);
+    e.profValidoW = u->renderSize.width;
+    e.profValidoH = u->renderSize.height;
+    e.maxRenderW = maxRenderW;
+    e.maxRenderH = maxRenderH;
+    e.exposicao = static_cast<ID3D12Resource*>(u->exposure.resource);
+    e.expEstado = Estado(u->exposure.state);
+    e.preExposicao = u->preExposure > 0 ? u->preExposure : 1.f;
+    e.jitterX = u->jitterOffset.x;
+    e.jitterY = u->jitterOffset.y;
+    e.perto = u->cameraNear;
+    e.longe = u->cameraFar;
+    e.fovY = u->cameraFovAngleVertical;
+    e.reset = u->reset;
+    // sem as flags (o modulo chegou depois de o jogo criar o contexto): o padrao do UE5 (Z invertido e infinito) e a
+    // cor em ponto flutuante = HDR linear
+    e.profInvertida = (flags & FFX_UPSCALE_ENABLE_DEPTH_INVERTED) != 0;
+    e.profInvertidaConhecida = conhecidas;
+    e.profInfinita = conhecidas ? (flags & FFX_UPSCALE_ENABLE_DEPTH_INFINITE) != 0
+                                : (u->cameraFar <= 0.f || u->cameraFar > 1e6f || u->cameraFar < u->cameraNear);
+    e.hdr = conhecidas ? (flags & FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE) != 0 : Float(cor->GetDesc().Format);
+    return e;
+}
+
+// modo antes do FSR (cab->antesDoFsr): a cor de render do jogo e copiada para g_corPre (com UAV), o cliente exporta a copia sem
+// edicao e soma nela a edicao mais recente (reprojetada pelo movimento), e o FSR le a copia. A rede nunca ve a propria edicao, o FSR
+// acumula a edicao no tempo com os vetores do jogo, e o jogo so espera a rede se o overlay pedir (cab->espera)
+static ID3D12Resource* g_corPre = nullptr;
+static D3D12_RESOURCE_STATES g_corPreEstado = D3D12_RESOURCE_STATE_COMMON;
+static void Barreira(ID3D12GraphicsCommandList* l, ID3D12Resource* r, D3D12_RESOURCE_STATES a, D3D12_RESOURCE_STATES b)
+{
+    if (a == b)
+        return;
+    D3D12_RESOURCE_BARRIER br{};
+    br.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    br.Transition.pResource = r;
+    br.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    br.Transition.StateBefore = a;
+    br.Transition.StateAfter = b;
+    l->ResourceBarrier(1, &br);
+}
+ffxReturnCode_t DespachaAntesDoFsr(ffxContext* ctx, const ffxDispatchDescHeader* desc)
+{
+    const auto* u = reinterpret_cast<const ffxDispatchDescUpscale*>(desc);
+    auto* lista = static_cast<ID3D12GraphicsCommandList*>(u->commandList);
+    auto* corJogo = static_cast<ID3D12Resource*>(u->color.resource);
+    auto* mov = static_cast<ID3D12Resource*>(u->motionVectors.resource);
+    auto* prof = static_cast<ID3D12Resource*>(u->depth.resource);
+    if (!lista || !corJogo || !mov || !prof || !g_dev)
+        return oDespacha(ctx, desc);
+    NotaProfFsr(prof);
+    LimiteNoDespacho();
+    g_listaFsrNativa = dlss5ov::ListaNativa(lista);
+    ContaQuadro();
+    g_cli.EsperaEdicao(g_mx); // so espera se o overlay pediu (cab->espera)
+    std::lock_guard<std::mutex> lk(g_mx);
+    const D3D12_RESOURCE_DESC dc = corJogo->GetDesc();
+    if (!g_corPre || g_corPre->GetDesc().Width != dc.Width || g_corPre->GetDesc().Height != dc.Height || g_corPre->GetDesc().Format != dc.Format)
+    {
+        if (g_corPre)
+            g_corPre->Release();
+        g_corPre = nullptr;
+        D3D12_RESOURCE_DESC rd = dc;
+        rd.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        rd.Flags &= ~D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+        D3D12_HEAP_PROPERTIES hp{};
+        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        if (FAILED(g_dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&g_corPre))))
+        {
+            static bool dito = false;
+            if (!dito)
+                Log("antes do FSR: a copia da cor de render nao foi criada (%llux%u formato %d): o FSR segue com a cor do jogo",
+                    (unsigned long long)dc.Width, dc.Height, (int)dc.Format);
+            dito = true;
+            g_corPre = nullptr;
+            return oDespacha(ctx, desc);
+        }
+        g_corPre->SetName(L"DLSS5: cor de render antes do FSR (copia editada)");
+        g_corPreEstado = D3D12_RESOURCE_STATE_COMMON;
+        Log("antes do FSR: copia da cor de render %llux%u formato %d", (unsigned long long)dc.Width, dc.Height, (int)dc.Format);
+    }
+    const D3D12_RESOURCE_STATES estJogo = Estado(u->color.state);
+    Barreira(lista, corJogo, estJogo, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    Barreira(lista, g_corPre, g_corPreEstado, D3D12_RESOURCE_STATE_COPY_DEST);
+    lista->CopyResource(g_corPre, corJogo);
+    Barreira(lista, corJogo, D3D12_RESOURCE_STATE_COPY_SOURCE, estJogo);
+    Barreira(lista, g_corPre, D3D12_RESOURCE_STATE_COPY_DEST, estJogo);
+    g_corPreEstado = estJogo;
+    dlss5ov::EntradasJogo e = Entradas(ctx, u, g_corPre, mov, prof);
+    e.corEstado = estJogo;
+    e.corValidoW = u->renderSize.width;
+    e.corValidoH = u->renderSize.height;
+    if (g_cli.Quadro(lista, e))
+        g_lista = lista;
+    ffxDispatchDescUpscale copia;
+    std::memcpy(&copia, u, sizeof copia);
+    copia.color.resource = g_corPre;
+    return oDespacha(ctx, &copia.header);
 }
 
 ffxReturnCode_t Despacha(ffxContext* ctx, const ffxDispatchDescHeader* desc)
 {
+    if (desc && desc->type == FFX_API_DISPATCH_DESC_TYPE_UPSCALE && g_clienteOk && g_cli.Cab() && g_cli.Cab()->ativo &&
+        g_cli.Cab()->antesDoFsr)
+    {
+        DizTipo("despacho", desc->type);
+        NomeiaEntradas(desc);
+        return DespachaAntesDoFsr(ctx, desc);
+    }
     if (desc)
     {
         DizTipo("despacho", desc->type);
@@ -672,56 +1056,17 @@ ffxReturnCode_t Despacha(ffxContext* ctx, const ffxDispatchDescHeader* desc)
             return r;
         }
     }
-    uint32_t flags = 0, maxRenderW = 0, maxRenderH = 0;
+    dlss5ov::EntradasJogo e = Entradas(ctx, u, cor, mov, prof);
+    // (o diagnostico abaixo usa as flags e a origem do movimento)
+    uint32_t flags = 0;
     if (ctx)
     {
         auto it = g_flags.find(*ctx);
         if (it != g_flags.end())
             flags = it->second;
-        auto im = g_maxRender.find(*ctx);
-        if (im != g_maxRender.end())
-            maxRenderW = im->second.first, maxRenderH = im->second.second;
     }
     const bool conhecidas = (flags & 0x80000000u) != 0;
-    dlss5ov::EntradasJogo e;
-    e.cor = cor;
-    e.corEstado = Estado(u->output.state);
-    e.corValidoW = u->upscaleSize.width;
-    e.corValidoH = u->upscaleSize.height;
-    e.mov = mov;
-    e.movEstado = Estado(u->motionVectors.state);
-    e.movEscalaX = u->motionVectorScale.x;
-    e.movEscalaY = u->motionVectorScale.y;
-    const D3D12_RESOURCE_DESC dMov = mov->GetDesc();
-    const bool movSaida = conhecidas ? (flags & FFX_UPSCALE_ENABLE_DISPLAY_RESOLUTION_MOTION_VECTORS) != 0
-                                     : MovNaSaida(u->renderSize.width, u->upscaleSize.width, u->upscaleSize.height, dMov.Width,
-                                                  dMov.Height, prof->GetDesc().Width);
-    e.movEspacoW = movSaida ? u->upscaleSize.width : u->renderSize.width;
-    e.movEspacoH = movSaida ? u->upscaleSize.height : u->renderSize.height;
-    e.movValidoW = e.movEspacoW;
-    e.movValidoH = e.movEspacoH;
-    e.prof = prof;
-    e.profEstado = Estado(u->depth.state);
-    e.profValidoW = u->renderSize.width;
-    e.profValidoH = u->renderSize.height;
-    e.maxRenderW = maxRenderW;
-    e.maxRenderH = maxRenderH;
-    e.exposicao = static_cast<ID3D12Resource*>(u->exposure.resource);
-    e.expEstado = Estado(u->exposure.state);
-    e.preExposicao = u->preExposure > 0 ? u->preExposure : 1.f;
-    e.jitterX = u->jitterOffset.x;
-    e.jitterY = u->jitterOffset.y;
-    e.perto = u->cameraNear;
-    e.longe = u->cameraFar;
-    e.fovY = u->cameraFovAngleVertical;
-    e.reset = u->reset;
-    // sem as flags (o modulo chegou depois de o jogo criar o contexto): o padrao do UE5 (Z invertido e infinito) e a
-    // cor em ponto flutuante = HDR linear
-    e.profInvertida = (flags & FFX_UPSCALE_ENABLE_DEPTH_INVERTED) != 0;
-    e.profInvertidaConhecida = conhecidas;
-    e.profInfinita = conhecidas ? (flags & FFX_UPSCALE_ENABLE_DEPTH_INFINITE) != 0
-                                : (u->cameraFar <= 0.f || u->cameraFar > 1e6f || u->cameraFar < u->cameraNear);
-    e.hdr = conhecidas ? (flags & FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE) != 0 : Float(cor->GetDesc().Format);
+    const bool movSaida = e.movEspacoW == u->upscaleSize.width && u->upscaleSize.width != u->renderSize.width;
     if (g_cli.Quadro(lista, e))
         g_lista = lista;
     {
@@ -739,6 +1084,13 @@ ffxReturnCode_t Despacha(ffxContext* ctx, const ffxDispatchDescHeader* desc)
             foraDito = g_cli.ForaDoOrcamento();
             if (foraDito)
                 Log("%u texturas criadas acima do orcamento de VRAM do jogo (sem elas a captura nao liga)", foraDito);
+        }
+        static uint32_t ramDito = 0;
+        if (ramDito != g_cli.NaRam())
+        {
+            ramDito = g_cli.NaRam();
+            if (ramDito)
+                Log("%u texturas na RAM compartilhada: a VRAM recusou mesmo acima do orcamento (mais lento, mas a captura liga)", ramDito);
         }
     }
     {

@@ -18,6 +18,17 @@ inline D3D12_HEAP_PROPERTIES HeapDaRam()
     return hp;
 }
 
+// teste: DLSS5_TESTE_SEM_VRAM=1 faz a criacao normal falhar por falta de VRAM (exercita o caminho acima do orcamento); =2 faz esse
+// falhar tambem (exercita a RAM compartilhada)
+inline int TesteSemVram()
+{
+    static const int v = [] {
+        wchar_t b[4] = {};
+        return GetEnvironmentVariableW(L"DLSS5_TESTE_SEM_VRAM", b, 4) ? int(b[0] - L'0') : 0;
+    }();
+    return v;
+}
+
 inline void TextoVramJogo(ID3D12Device* d, char* texto, size_t n)
 {
     texto[0] = 0;

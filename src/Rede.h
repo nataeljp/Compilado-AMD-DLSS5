@@ -20,7 +20,7 @@ struct ParamsRede
     bool redeCompleta = true; // os 71 blocos (sem pular 42/43/46)
     float suaviza = 0.f;    // suavizacao temporal da saida (precisa de movimento), 0..0,8
     float forcaHistorico = 1.f; // historico da propria rede: escala do peso que a cabeca de historico decide, 0..1
-    float recorteHistorico = 1.f; // historico da propria rede: gama do recorte pela vizinhanca da saida crua (0 = sem)
+    float recorteHistorico = 0.f; // sempre 0 (sem recorte): o recorte pela vizinhanca so piorava depois que a resposta atrasada foi corrigida (medido 2026-11-08 no jogo de teste: rastro 0,367 -> 0,44 com 1); saiu do painel
 };
 
 // A rede roda numa fila D3D12 so dela (a da sessao do runtime): a ponte do runtime faz a fila da sessao esperar o HIP
@@ -46,7 +46,7 @@ class Rede
     bool Chegou() const { return emVoo && cerca->GetCompletedValue() >= valorJob; } // sem esperar
     // espera a resposta ate `ms` (INFINITE = sem prazo); false = nao chegou (a rede segue em voo e o quadro sai sem ela)
     bool EsperaChegar(DWORD ms = INFINITE);
-    // ha quanto tempo o trabalho em voo foi enviado (0 sem trabalho): a rede parada (VRAM cheia) aparece no painel
+    // ha quanto tempo a GPU esta com o trabalho em voo sem terminar (0 sem trabalho ou com a resposta ja pronta)
     double MsEmVoo() const;
     // depois que chegou: libera o trabalho no runtime (a resposta ja e uma copia nossa)
     void Aposenta();
