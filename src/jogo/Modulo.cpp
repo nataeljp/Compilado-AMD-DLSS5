@@ -21,8 +21,6 @@
 #include <mutex>
 #include <cwctype>
 #include <string>
-#include <unordered_map>
-#include <vector>
 
 void NotaProfFsr(ID3D12Resource* r); // Apresenta.cpp
 void LimiteNoDespacho();              // Apresenta.cpp
@@ -35,9 +33,68 @@ dlss5ov::ClienteBuffer& g_cli = *new dlss5ov::ClienteBuffer;
 bool g_clienteOk = false, g_clienteFalhou = false;
 ID3D12Device* g_dev = nullptr;
 ID3D12GraphicsCommandList* g_lista = nullptr; // a lista em que o cliente gravou (sinaliza quando for submetida)
-std::unordered_map<ffxContext, uint32_t> g_flags; // flags de criacao de cada contexto de upscale
-// o maior tamanho de render declarado na criacao de cada contexto (as texturas do cliente cabem nele)
-std::unordered_map<ffxContext, std::pair<uint32_t, uint32_t>> g_maxRender;
+// Tabela plana contigua em C para contextos de upscale: zero alocacao dinamica, zero STL
+struct ContextoUpscale
+{
+    ffxContext ctx;
+    uint32_t flags;
+    uint32_t maxRenderW;
+    uint32_t maxRenderH;
+};
+static constexpr size_t kMaxContextosUpscale = 16;
+static ContextoUpscale g_contextos[kMaxContextosUpscale] = {};
+static size_t g_numContextos = 0;
+static SRWLOCK g_srwContextos = SRWLOCK_INIT;
+
+static void GuardaContexto(ffxContext ctx, uint32_t flags, uint32_t maxW, uint32_t maxH)
+{
+    if (!ctx)
+        return;
+    AcquireSRWLockExclusive(&g_srwContextos);
+    for (size_t i = 0; i < g_numContextos; ++i)
+    {
+        if (g_contextos[i].ctx == ctx)
+        {
+            g_contextos[i].flags = flags;
+            g_contextos[i].maxRenderW = maxW;
+            g_contextos[i].maxRenderH = maxH;
+            ReleaseSRWLockExclusive(&g_srwContextos);
+            return;
+        }
+    }
+    if (g_numContextos < kMaxContextosUpscale)
+    {
+        g_contextos[g_numContextos].ctx = ctx;
+        g_contextos[g_numContextos].flags = flags;
+        g_contextos[g_numContextos].maxRenderW = maxW;
+        g_contextos[g_numContextos].maxRenderH = maxH;
+        ++g_numContextos;
+    }
+    ReleaseSRWLockExclusive(&g_srwContextos);
+}
+
+static bool BuscaContexto(ffxContext ctx, uint32_t* outFlags, uint32_t* outMaxW, uint32_t* outMaxH)
+{
+    if (!ctx)
+        return false;
+    AcquireSRWLockShared(&g_srwContextos);
+    for (size_t i = 0; i < g_numContextos; ++i)
+    {
+        if (g_contextos[i].ctx == ctx)
+        {
+            if (outFlags)
+                *outFlags = g_contextos[i].flags;
+            if (outMaxW)
+                *outMaxW = g_contextos[i].maxRenderW;
+            if (outMaxH)
+                *outMaxH = g_contextos[i].maxRenderH;
+            ReleaseSRWLockShared(&g_srwContextos);
+            return true;
+        }
+    }
+    ReleaseSRWLockShared(&g_srwContextos);
+    return false;
+}
 FILE* g_log = nullptr;
 HMODULE g_eu = nullptr;
 // dispositivo removido (o DRED, junto do vigia): o dispositivo do FSR do jogo (segurado: nunca solto) e a lista do
@@ -388,15 +445,28 @@ void ContaQuadro()
 }
 
 // o que o jogo pede a API da AMD, uma vez por tipo: mostra se o upscale passa mesmo por aqui (FSR ligado no menu, outro
-// caminho, ou um tipo novo do SDK que o modulo nao conhece)
+// caminho, ou um tipo novo do SDK que o modulo nao conhece). Array plano estatico em C sem STL.
 void DizTipo(const char* onde, uint64_t tipo)
 {
-    static std::mutex mx;
-    static std::vector<uint64_t> vistos;
-    std::lock_guard<std::mutex> lk(mx);
-    if (vistos.size() >= 64 || std::find(vistos.begin(), vistos.end(), tipo) != vistos.end())
+    static SRWLOCK srw = SRWLOCK_INIT;
+    static uint64_t vistos[64] = {};
+    static size_t numVistos = 0;
+    AcquireSRWLockExclusive(&srw);
+    for (size_t i = 0; i < numVistos; ++i)
+    {
+        if (vistos[i] == tipo)
+        {
+            ReleaseSRWLockExclusive(&srw);
+            return;
+        }
+    }
+    if (numVistos >= 64)
+    {
+        ReleaseSRWLockExclusive(&srw);
         return;
-    vistos.push_back(tipo);
+    }
+    vistos[numVistos++] = tipo;
+    ReleaseSRWLockExclusive(&srw);
     Log("API da AMD: %s tipo 0x%llx", onde, (unsigned long long)tipo);
 }
 
@@ -410,9 +480,7 @@ ffxReturnCode_t CriaContexto(ffxContext* ctx, ffxCreateContextDescHeader* desc, 
             if (h->type == FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE)
             {
                 const auto* u = reinterpret_cast<const ffxCreateContextDescUpscale*>(h);
-                std::lock_guard<std::mutex> lk(g_mx);
-                g_flags[*ctx] = u->flags | 0x80000000u; // bit alto: flags conhecidas
-                g_maxRender[*ctx] = {u->maxRenderSize.width, u->maxRenderSize.height};
+                GuardaContexto(*ctx, u->flags | 0x80000000u, u->maxRenderSize.width, u->maxRenderSize.height);
                 Log("contexto de upscale criado: flags 0x%x, render ate %ux%u, saida %ux%u", u->flags,
                     u->maxRenderSize.width, u->maxRenderSize.height, u->maxUpscaleSize.width, u->maxUpscaleSize.height);
             }
@@ -852,14 +920,7 @@ static dlss5ov::EntradasJogo Entradas(ffxContext* ctx, const ffxDispatchDescUpsc
 {
     uint32_t flags = 0, maxRenderW = 0, maxRenderH = 0;
     if (ctx)
-    {
-        auto it = g_flags.find(*ctx);
-        if (it != g_flags.end())
-            flags = it->second;
-        auto im = g_maxRender.find(*ctx);
-        if (im != g_maxRender.end())
-            maxRenderW = im->second.first, maxRenderH = im->second.second;
-    }
+        BuscaContexto(*ctx, &flags, &maxRenderW, &maxRenderH);
     const bool conhecidas = (flags & 0x80000000u) != 0;
     dlss5ov::EntradasJogo e;
     e.cor = cor;
@@ -1060,11 +1121,7 @@ ffxReturnCode_t Despacha(ffxContext* ctx, const ffxDispatchDescHeader* desc)
     // (o diagnostico abaixo usa as flags e a origem do movimento)
     uint32_t flags = 0;
     if (ctx)
-    {
-        auto it = g_flags.find(*ctx);
-        if (it != g_flags.end())
-            flags = it->second;
-    }
+        BuscaContexto(*ctx, &flags, nullptr, nullptr);
     const bool conhecidas = (flags & 0x80000000u) != 0;
     const bool movSaida = e.movEspacoW == u->upscaleSize.width && u->upscaleSize.width != u->renderSize.width;
     if (g_cli.Quadro(lista, e))

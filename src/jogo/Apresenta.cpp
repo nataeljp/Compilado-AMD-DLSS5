@@ -16,7 +16,6 @@
 #include <cstring>
 #include <mutex>
 #include <utility>
-#include <vector>
 
 void LogModulo(const char* fmt, ...);
 
@@ -28,7 +27,8 @@ CabApi* g_cab = nullptr;
 std::mutex g_mx;
 uint32_t g_geracao = 0;
 uint64_t g_n = 0;
-std::vector<HANDLE> g_handles;
+HANDLE g_handles[8] = {};
+size_t g_numHandles = 0;
 ULONGLONG g_vivoEm = 0, g_tentaEm = 0, g_alvoVistoEm = 0;
 uint64_t g_presents = 0; // a cada Present, copiando ou nao
 
@@ -46,9 +46,10 @@ void Erro(const char* oque, HRESULT hr)
 
 void FechaHandles()
 {
-    for (HANDLE h : g_handles)
-        CloseHandle(h);
-    g_handles.clear();
+    for (size_t i = 0; i < g_numHandles; ++i)
+        if (g_handles[i])
+            CloseHandle(g_handles[i]);
+    g_numHandles = 0;
 }
 
 // uma textura compartilhada nao carrega a vista sRGB: copia os mesmos bytes, e o overlay decodifica
@@ -221,7 +222,8 @@ bool Prepara12(ID3D12CommandQueue* q, UINT w, UINT h, DXGI_FORMAT f)
         hr = g_12.dev->CreateSharedHandle(g_12.tex[s].Get(), nullptr, GENERIC_ALL, nome, &c);
         if (FAILED(hr))
             return Erro("nome da textura", hr), Solta12(), false;
-        g_handles.push_back(c);
+        if (g_numHandles < 8)
+            g_handles[g_numHandles++] = c;
     }
     HRESULT hr = g_12.dev->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&g_12.cerca));
     dlss5ov::NomeRecursoApi(nome, 128, pid, g_geracao, L"cerca", 0);
@@ -229,7 +231,8 @@ bool Prepara12(ID3D12CommandQueue* q, UINT w, UINT h, DXGI_FORMAT f)
         hr = g_12.dev->CreateSharedHandle(g_12.cerca.Get(), nullptr, GENERIC_ALL, nome, &c);
     if (FAILED(hr))
         return Erro("cerca", hr), Solta12(), false;
-    g_handles.push_back(c);
+    if (g_numHandles < 8)
+        g_handles[g_numHandles++] = c;
     g_12.w = w, g_12.h = h, g_12.fmt = f;
     Publica(w, h, f, 12);
     return true;
@@ -305,7 +308,17 @@ using PfnBarreira = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, c
 PfnBarreira oBarreira = nullptr;
 std::mutex g_mxProf;
 ComPtr<ID3D12Resource> g_prof12[dlss5ov::kSlotsProf];
-std::vector<HANDLE> g_handlesProf;
+HANDLE g_handlesProf[8] = {};
+size_t g_numHandlesProf = 0;
+
+void FechaHandlesProf()
+{
+    for (size_t i = 0; i < g_numHandlesProf; ++i)
+        if (g_handlesProf[i])
+            CloseHandle(g_handlesProf[i]);
+    g_numHandlesProf = 0;
+}
+
 uint32_t g_profGeracao = 0;
 // Qual buffer e a cena? Tamanho e ordem nao dizem: no Cyberpunk ha um de 3840x2160 depois do FSR, e na boate o primeiro do quadro, do tamanho certo, so tinha
 // tres objetos. Se o jogo usa FSR, e o que ele entrega ao FSR. Senao, o primeiro de um quadro inteiro, e o overlay olha o conteudo (FonteApi::AvaliaProf): vazio, pede
@@ -333,16 +346,21 @@ uint64_t g_querDesde = 0; // o Present em que a profundidade foi pedida: a escol
 struct ProfVelha
 {
     ComPtr<ID3D12Resource> r;
-    uint64_t ate;
+    uint64_t ate = 0;
 };
-std::vector<ProfVelha> g_profVelhas;
+constexpr size_t kMaxProfVelhas = 16;
+ProfVelha g_profVelhas[kMaxProfVelhas] = {};
+size_t g_numProfVelhas = 0;
+
 struct ProfPendente
 {
     ID3D12CommandList* lista;
     UINT slot;
     uint64_t present;
 };
-std::vector<ProfPendente> g_profPendentes;
+constexpr size_t kMaxProfPendentes = 16;
+ProfPendente g_profPendentes[kMaxProfPendentes] = {};
+size_t g_numProfPendentes = 0;
 uint64_t g_profTentaEm = 0; // as texturas nao couberam: nao tenta de novo a cada barreira, com o jogo ja sem memoria
 void ProfSemVram()
 {
@@ -460,25 +478,32 @@ void FechaQuadroAlvoProf()
         g_querDesde = 0;
     else if (!g_querDesde)
         g_querDesde = g_presents;
-    for (size_t i = 0; i < g_profVelhas.size();)
+    for (size_t i = 0; i < g_numProfVelhas;)
+    {
         if (g_presents >= g_profVelhas[i].ate)
-            g_profVelhas.erase(g_profVelhas.begin() + i);
+        {
+            g_profVelhas[i].r.Reset();
+            for (size_t j = i; j + 1 < g_numProfVelhas; ++j)
+                g_profVelhas[j] = std::move(g_profVelhas[j + 1]);
+            --g_numProfVelhas;
+        }
         else
             ++i;
+    }
 }
 
 void SoltaProf12()
 {
     std::lock_guard<std::mutex> lk(g_mxProf);
     g_cab->profGeracao = 0;
-    g_profPendentes.clear();
+    g_numProfPendentes = 0;
     g_nProfPendentes.store(0);
-    for (HANDLE x : g_handlesProf)
-        CloseHandle(x);
-    g_handlesProf.clear();
+    FechaHandlesProf();
     for (auto& p : g_prof12)
         p.Reset();
-    g_profVelhas.clear();
+    for (size_t i = 0; i < g_numProfVelhas; ++i)
+        g_profVelhas[i].r.Reset();
+    g_numProfVelhas = 0;
     g_nRuinsProf = 0;
     g_cab->profExata = 0;
     g_cab->profW = g_cab->profH = 0;
@@ -492,14 +517,12 @@ void AposentaProf12()
 {
     std::lock_guard<std::mutex> lk(g_mxProf);
     g_cab->profGeracao = 0;
-    g_profPendentes.clear();
+    g_numProfPendentes = 0;
     g_nProfPendentes.store(0);
-    for (HANDLE x : g_handlesProf)
-        CloseHandle(x);
-    g_handlesProf.clear();
+    FechaHandlesProf();
     for (auto& p : g_prof12)
-        if (p)
-            g_profVelhas.push_back({std::move(p), g_presents + 16});
+        if (p && g_numProfVelhas < kMaxProfVelhas)
+            g_profVelhas[g_numProfVelhas++] = {std::move(p), g_presents + 16};
     g_cab->profW = g_cab->profH = 0;
 }
 
@@ -514,15 +537,13 @@ bool CriaProf12(UINT w, UINT h)
     rd.SampleDesc.Count = 1;
     rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
     g_cab->profGeracao = 0;
-    g_profPendentes.clear();
+    g_numProfPendentes = 0;
     g_nProfPendentes.store(0);
-    for (HANDLE x : g_handlesProf)
-        CloseHandle(x);
-    g_handlesProf.clear();
+    FechaHandlesProf();
     // nao solta agora: uma lista do jogo ja gravada pode estar copiando para elas (solta-las aqui derrubava a GPU)
     for (auto& p : g_prof12)
-        if (p)
-            g_profVelhas.push_back({std::move(p), g_presents + 16});
+        if (p && g_numProfVelhas < kMaxProfVelhas)
+            g_profVelhas[g_numProfVelhas++] = {std::move(p), g_presents + 16};
     ++g_profGeracao;
     wchar_t nome[128];
     for (uint32_t s = 0; s < dlss5ov::kSlotsProf; ++s)
@@ -534,7 +555,8 @@ bool CriaProf12(UINT w, UINT h)
         g_prof12[s]->SetName(L"DLSS5Overlay");
         if (FAILED(g_12.dev->CreateSharedHandle(g_prof12[s].Get(), nullptr, GENERIC_ALL, nome, &c)))
             return false;
-        g_handlesProf.push_back(c);
+        if (g_numHandlesProf < 8)
+            g_handlesProf[g_numHandlesProf++] = c;
         g_cab->quadroProf[s] = 0;
     }
     g_cab->profW = w, g_cab->profH = h;
@@ -585,23 +607,26 @@ void CopiaProf12(ID3D12GraphicsCommandList* l, const D3D12_RESOURCE_TRANSITION_B
     // a mesma lista segue no slot dela (nada foi enviado); outra lista, um slot livre: nem publicado sem ler, nem de outra lista por enviar
     ID3D12CommandList* lista = l;
     int s = -1;
-    for (const ProfPendente& p : g_profPendentes)
-        if (p.lista == lista)
-            s = int(p.slot);
+    for (size_t i = 0; i < g_numProfPendentes; ++i)
+        if (g_profPendentes[i].lista == lista)
+            s = int(g_profPendentes[i].slot);
     if (s < 0)
     {
         for (UINT p = 0; p < dlss5ov::kSlotsProf && s < 0; ++p)
         {
             bool ocupado = g_cab->quadroProf[p] > g_cab->consumido;
-            for (const ProfPendente& e : g_profPendentes)
-                ocupado |= e.slot == p;
+            for (size_t i = 0; i < g_numProfPendentes; ++i)
+                ocupado |= g_profPendentes[i].slot == p;
             if (!ocupado)
                 s = int(p);
         }
         if (s < 0)
             return;
-        g_profPendentes.push_back({lista, UINT(s), g_presents});
-        g_nProfPendentes.store(int(g_profPendentes.size()));
+        if (g_numProfPendentes < kMaxProfPendentes)
+        {
+            g_profPendentes[g_numProfPendentes++] = {lista, UINT(s), g_presents};
+            g_nProfPendentes.store(int(g_numProfPendentes));
+        }
     }
     D3D12_RESOURCE_BARRIER x{};
     x.Transition = {b.pResource, b.Subresource, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COPY_SOURCE};
@@ -629,7 +654,7 @@ void NotaEnvioProf(UINT n, ID3D12CommandList* const* l)
         return;
     std::lock_guard<std::mutex> lk(g_mxProf);
     const uint64_t q = g_n + 1;
-    for (size_t e = 0; e < g_profPendentes.size();)
+    for (size_t e = 0; e < g_numProfPendentes;)
     {
         bool foi = false;
         for (UINT i = 0; i < n && !foi; ++i)
@@ -648,9 +673,11 @@ void NotaEnvioProf(UINT n, ID3D12CommandList* const* l)
             g_cab->quadroProf[g_profPendentes[e].slot] = q;
             g_profUltimaCopia = g_presents;
         }
-        g_profPendentes.erase(g_profPendentes.begin() + e);
+        for (size_t j = e; j + 1 < g_numProfPendentes; ++j)
+            g_profPendentes[j] = g_profPendentes[j + 1];
+        --g_numProfPendentes;
     }
-    g_nProfPendentes.store(int(g_profPendentes.size()));
+    g_nProfPendentes.store(int(g_numProfPendentes));
 }
 
 // ---- D3D11 ----
@@ -721,7 +748,8 @@ bool Prepara11(ID3D11Device* d, UINT w, UINT h, DXGI_FORMAT f)
             hr = r->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, nome, &c);
         if (FAILED(hr))
             return Erro("textura", hr), Solta11(), false;
-        g_handles.push_back(c);
+        if (g_numHandles < 8)
+            g_handles[g_numHandles++] = c;
     }
     HRESULT hr = g_11.dev->CreateFence(0, D3D11_FENCE_FLAG_SHARED, IID_PPV_ARGS(&g_11.cerca));
     dlss5ov::NomeRecursoApi(nome, 128, pid, g_geracao, L"cerca", 0);
@@ -729,7 +757,8 @@ bool Prepara11(ID3D11Device* d, UINT w, UINT h, DXGI_FORMAT f)
         hr = g_11.cerca->CreateSharedHandle(nullptr, GENERIC_ALL, nome, &c);
     if (FAILED(hr))
         return Erro("cerca", hr), Solta11(), false;
-    g_handles.push_back(c);
+    if (g_numHandles < 8)
+        g_handles[g_numHandles++] = c;
     g_11.w = w, g_11.h = h, g_11.fmt = f;
     Publica(w, h, f, 11);
     return true;
@@ -780,9 +809,7 @@ void SoltaProf11()
     g_cab->profGeracao = 0;
     if (g_11.ctx)
         g_11.ctx->Flush();
-    for (HANDLE x : g_handlesProf)
-        CloseHandle(x);
-    g_handlesProf.clear();
+    FechaHandlesProf();
     for (auto& p : g_11.prof)
         p.Reset();
     g_cab->profW = g_cab->profH = 0;
@@ -821,9 +848,7 @@ void CopiaProf11(UINT s, uint64_t n)
         td.Usage = D3D11_USAGE_DEFAULT;
         td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
         td.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
-        for (HANDLE x : g_handlesProf)
-            CloseHandle(x);
-        g_handlesProf.clear();
+        FechaHandlesProf();
         ++g_profGeracao;
         wchar_t nome[128];
         for (uint32_t i = 0; i < dlss5ov::kSlotsApi; ++i)
@@ -837,7 +862,8 @@ void CopiaProf11(UINT s, uint64_t n)
                 ProfSemVram();
                 return;
             }
-            g_handlesProf.push_back(c);
+            if (g_numHandlesProf < 8)
+                g_handlesProf[g_numHandlesProf++] = c;
         }
         g_cab->profW = d.Width, g_cab->profH = d.Height;
         g_cab->profSlots = dlss5ov::kSlotsApi;
@@ -887,7 +913,9 @@ std::atomic<ID3D12CommandQueue*> g_filas[kMaxFilas] = {};
 std::atomic<int> g_nFilas{0};
 std::atomic<ID3D12CommandQueue*> g_ultimaFila{nullptr};
 std::mutex g_mxFilas;
-std::vector<ID3D12CommandQueue*> g_filasAlem; // alem das 16: so a referencia, uma por fila (a ultima enviada pode ser uma delas)
+constexpr int kMaxFilasAlem = 16;
+ID3D12CommandQueue* g_filasAlem[kMaxFilasAlem] = {}; // alem das 16: array plano, zero heap
+int g_nFilasAlem = 0;
 thread_local ID3D12CommandQueue* t_ultimaFila = nullptr;
 using PfnExecuta = void(STDMETHODCALLTYPE*)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
 PfnExecuta oExecuta = nullptr;
@@ -910,10 +938,16 @@ void STDMETHODCALLTYPE GExecuta(ID3D12CommandQueue* q, UINT n, ID3D12CommandList
                     g_filas[total].store(q);
                     g_nFilas.store(total + 1);
                 }
-                else if (std::find(g_filasAlem.begin(), g_filasAlem.end(), q) == g_filasAlem.end())
+                else
                 {
-                    q->AddRef(); // uma por fila: antes era uma por envio
-                    g_filasAlem.push_back(q);
+                    bool acheiAlem = false;
+                    for (int a = 0; a < g_nFilasAlem; ++a)
+                        if (g_filasAlem[a] == q) { acheiAlem = true; break; }
+                    if (!acheiAlem && g_nFilasAlem < kMaxFilasAlem)
+                    {
+                        q->AddRef(); // uma por fila
+                        g_filasAlem[g_nFilasAlem++] = q;
+                    }
                 }
             }
         }
@@ -931,9 +965,8 @@ int CopiaFilas(ID3D12CommandQueue** f, int max)
     int n = 0;
     for (int i = 0; i < g_nFilas.load() && n < max; ++i)
         f[n++] = g_filas[i].load();
-    for (ID3D12CommandQueue* q : g_filasAlem)
-        if (n < max)
-            f[n++] = q;
+    for (int i = 0; i < g_nFilasAlem && n < max; ++i)
+        f[n++] = g_filasAlem[i];
     return n;
 }
 
@@ -1150,13 +1183,15 @@ template <int I> HRESULT STDMETHODCALLTYPE GEspaco(IDXGISwapChain3* sc, DXGI_COL
     return hr;
 }
 
-std::vector<void*> g_enganchados;
+void* g_enganchados[32] = {};
+size_t g_numEnganchados = 0;
 template <class Pfn> void Anexa(void* f, Pfn& original, void* gancho)
 {
-    for (void* e : g_enganchados)
-        if (e == f)
+    for (size_t i = 0; i < g_numEnganchados; ++i)
+        if (g_enganchados[i] == f)
             return;
-    g_enganchados.push_back(f);
+    if (g_numEnganchados < 32)
+        g_enganchados[g_numEnganchados++] = f;
     original = reinterpret_cast<Pfn>(f);
     DetourAttach(reinterpret_cast<PVOID*>(&original), gancho);
 }
