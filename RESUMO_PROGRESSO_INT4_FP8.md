@@ -1,7 +1,9 @@
-# Resumo Técnico de Progresso — DLSS5-Overlay (INT4 RDNA4 & Treino PyTorch ROCm FP8)
+# Resumo Técnico de Progresso — DLSS5-Overlay (Decisão Definitiva: Runtime FP8 + Treino PyTorch ROCm)
 
 **Data:** 2026-12-06  
 **GPU Alvo:** AMD Radeon RX 9070 (`gfx1201`)
+
+> **Decisão Arquitetural Definitiva:** O runtime **`INT4` foi descartado** (latência de `~228 ms` em `1080p` e degradação/ruído visual 4-bit). O pipeline oficial passa a ser **100% `FP8`** (`LmxxfNrRuntime.dll` / `native-game-tiled-assets`, meta `<= 18 ms`) com **treino por gradiente exato na RX 9070 via PyTorch ROCm** (`D:\AI_Claude\venv_pytorch_rocm`). A chamada à `hip_int4_net.dll` durante o diagnóstico de paridade foi feita exclusivamente com `INT4_REF_FP32=1` (**modo `FP32` puro**, sem quantização INT4), apenas como oráculo matemático do grafo.
 
 ---
 
