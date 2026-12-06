@@ -26,8 +26,8 @@ bool Overlay::Cria(Gpu& g, HINSTANCE inst)
     wc.lpszClassName = L"DLSS5OverlayJanela";
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     RegisterClassExW(&wc);
-    // WS_EX_LAYERED + WS_EX_TRANSPARENT: cliques atravessam; NOREDIRECTIONBITMAP: so o conteudo do DirectComposition
-    hwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT |
+    // WS_EX_TRANSPARENT + WM_NCHITTEST HTTRANSPARENT: cliques atravessam; NOREDIRECTIONBITMAP sem WS_EX_LAYERED para DComp HDR/SDR exato
+    hwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TRANSPARENT |
                                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
                            wc.lpszClassName, L"DLSS5 Overlay", WS_POPUP, 0, 0, 64, 64, nullptr, nullptr, inst, nullptr);
     if (!hwnd)
@@ -35,7 +35,6 @@ bool Overlay::Cria(Gpu& g, HINSTANCE inst)
         Log("overlay", Fmt("CreateWindowEx falhou: %lu", GetLastError()));
         return false;
     }
-    SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
     Ck(DCompositionCreateDevice(nullptr, IID_PPV_ARGS(&dcomp)), "DCompositionCreateDevice");
     Ck(dcomp->CreateTargetForHwnd(hwnd, TRUE, &alvo), "CreateTargetForHwnd");
     Ck(dcomp->CreateVisual(&visual), "CreateVisual");

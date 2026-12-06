@@ -116,16 +116,18 @@ void Solta12()
     g_12.w = g_12.h = 0;
 }
 
-// jogo no limite da VRAM: "the creation APIs will return failure" acima do orcamento; sem residencia a criacao passa
+// jogo no limite da VRAM: desvia caches/slots grandes para a RAM (L0) antes de pressionar ou despejar recursos do jogo
 HRESULT CriaTex12(const D3D12_RESOURCE_DESC& rd, ComPtr<ID3D12Resource>& t)
 {
     D3D12_HEAP_PROPERTIES ram = dlss5ov::HeapDaRam();
-    HRESULT hr = dlss5ov::QuerRam() ? g_12.dev->CreateCommittedResource(&ram, D3D12_HEAP_FLAG_SHARED, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&t)) : E_FAIL;
+    const UINT64 bytes = dlss5ov::BytesTex(g_12.dev.Get(), rd);
+    const bool prefereRam = dlss5ov::QuerRam() || (bytes >= (UINT64(16) << 20) && dlss5ov::PressaoVram(g_12.dev.Get(), bytes));
+    HRESULT hr = prefereRam ? g_12.dev->CreateCommittedResource(&ram, D3D12_HEAP_FLAG_SHARED, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&t)) : E_FAIL;
     static HRESULT ditoRam = S_FALSE;
-    if (dlss5ov::QuerRam() && hr != ditoRam)
+    if (prefereRam && hr != ditoRam)
     {
         ditoRam = hr;
-        LogModulo("captura da API: texturas %s (0x%08lx)", SUCCEEDED(hr) ? "na RAM" : "na VRAM", (unsigned long)hr);
+        LogModulo("captura da API: texturas %u MB %s (0x%08lx)", unsigned(bytes >> 20), SUCCEEDED(hr) ? "em cache RAM" : "na VRAM (driver recusou RAM)", (unsigned long)hr);
     }
     if (SUCCEEDED(hr))
         return hr;
@@ -134,6 +136,18 @@ HRESULT CriaTex12(const D3D12_RESOURCE_DESC& rd, ComPtr<ID3D12Resource>& t)
                                  : g_12.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_SHARED, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&t));
     if (hr != E_OUTOFMEMORY)
         return hr;
+    // VRAM cheia: tenta cache em RAM (L0) antes de forcar MakeResident contra as texturas do jogo
+    t.Reset();
+    const HRESULT hrRam = g_12.dev->CreateCommittedResource(&ram, D3D12_HEAP_FLAG_SHARED, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&t));
+    static HRESULT ditoSemVram = S_FALSE;
+    if (hrRam != ditoSemVram)
+    {
+        ditoSemVram = hrRam;
+        LogModulo("captura da API: VRAM cheia (0x%08lx); cache RAM %u MB: 0x%08lx", (unsigned long)hr, unsigned(bytes >> 20), (unsigned long)hrRam);
+    }
+    if (SUCCEEDED(hrRam))
+        return hrRam;
+    t.Reset();
     hr = dlss5ov::TesteSemVram() >= 2 ? E_OUTOFMEMORY
                                       : g_12.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_SHARED | D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&t));
     if (SUCCEEDED(hr))
@@ -141,18 +155,7 @@ HRESULT CriaTex12(const D3D12_RESOURCE_DESC& rd, ComPtr<ID3D12Resource>& t)
         ID3D12Pageable* p[] = {t.Get()};
         hr = g_12.dev->MakeResident(1, p);
     }
-    if (SUCCEEDED(hr))
-        return hr;
-    // nem acima do orcamento a VRAM aceitou: na RAM compartilhada (mais lenta), em vez de a captura nao ligar
-    t.Reset();
-    const HRESULT hrRam = g_12.dev->CreateCommittedResource(&ram, D3D12_HEAP_FLAG_SHARED, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&t));
-    static HRESULT ditoSemVram = S_FALSE;
-    if (hrRam != ditoSemVram)
-    {
-        ditoSemVram = hrRam;
-        LogModulo("captura da API: a VRAM recusou a textura (0x%08lx); na RAM compartilhada: 0x%08lx", (unsigned long)hr, (unsigned long)hrRam);
-    }
-    return SUCCEEDED(hrRam) ? hrRam : hr;
+    return hr;
 }
 
 void AposentaProf12();
@@ -499,12 +502,15 @@ void SoltaProf12()
     g_numProfPendentes = 0;
     g_nProfPendentes.store(0);
     FechaHandlesProf();
+    // Aposenta os buffers ainda potencialmente gravados em command lists recentes para evitar GPU use-after-free
     for (auto& p : g_prof12)
-        p.Reset();
-    for (size_t i = 0; i < g_numProfVelhas; ++i)
-        g_profVelhas[i].r.Reset();
-    g_numProfVelhas = 0;
-    g_nRuinsProf = 0;
+        if (p)
+        {
+            if (g_numProfVelhas < kMaxProfVelhas)
+                g_profVelhas[g_numProfVelhas++] = {std::move(p), g_presents + 16};
+            else
+                p.Reset();
+        }
     g_cab->profExata = 0;
     g_cab->profW = g_cab->profH = 0;
     g_nAlvosProf = 0;
@@ -703,6 +709,8 @@ void Solta11()
     g_11.cerca.Reset();
     g_11.w = g_11.h = 0;
 }
+
+void SoltaProf11();
 
 bool Prepara11(ID3D11Device* d, UINT w, UINT h, DXGI_FORMAT f)
 {

@@ -1,0 +1,62 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_EXT_shader_8bit_storage : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : enable
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+// Input QKV f32: [tokens][3][C], Output QKV fp8: [tokens][3][C]
+layout(set = 0, binding = 0) readonly buffer InQKV { float x[]; } bufIn;
+layout(set = 0, binding = 1) readonly buffer Scales { float s[]; } bufScale;
+layout(set = 0, binding = 2) writeonly buffer OutQKV { uint8_t y[]; } bufOut;
+layout(push_constant) uniform PC { uint tokens; uint C; uint scaleOffset; } pc;
+
+uint FloatToFp8E4M3(float x) {
+    uint b = floatBitsToUint(x);
+    uint s = (b >> 24) & 0x80u;
+    float ax = abs(x);
+    if (ax >= 448.0) return s | 0x7eu;
+    if (ax < 0.0009765625) return s;
+    if (ax < 0.015625) {
+        float scaled = ax * 512.0;
+        uint q = uint(scaled);
+        float r = scaled - float(q);
+        if (r > 0.5 || (r == 0.5 && (q & 1u) != 0u)) ++q;
+        if (q >= 8u) return s | 0x08u;
+        return s | q;
+    }
+    uint ab = b & 0x7fffffffu;
+    int exp = int((ab >> 23) & 0xffu) - 127 + 7;
+    uint mant = ab & 0x7fffffu;
+    uint qm = mant >> 20;
+    uint rem = mant & 0xfffffu;
+    if (rem > 0x80000u || (rem == 0x80000u && (qm & 1u) != 0u)) {
+        ++qm;
+        if (qm >= 8u) { qm = 0u; ++exp; }
+    }
+    if (exp >= 15 && qm >= 7u) return s | 0x7eu;
+    return s | (uint(exp) << 3) | qm;
+}
+
+void main() {
+    // 1 subgroup (32 threads) per (token, part, head)
+    uint tid = gl_WorkGroupID.x;
+    uint heads = pc.C / 32u;
+    uint head = tid % heads;
+    uint rem = tid / heads;
+    uint part = rem % 3u;
+    uint tok = rem / 3u;
+    if (tok >= pc.tokens) return;
+
+    uint lane = gl_LocalInvocationID.x;
+    uint idx = (tok * 3u + part) * pc.C + head * 32u + lane;
+    float v = bufIn.x[idx];
+    float inv = 1.0;
+    if (part < 2u) {
+        float ss = subgroupAdd(v * v);
+        inv = inversesqrt(max(ss, 6.198883056640625e-5));
+        if (part == 0u) inv *= bufScale.s[pc.scaleOffset + head];
+    }
+    bufOut.y[idx] = uint8_t(FloatToFp8E4M3(v * inv));
+}

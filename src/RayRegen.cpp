@@ -530,7 +530,8 @@ void RayRegen::MedePontos(bool invertidaConhecida)
                            invertida ? "Z invertido" : "Z direto", moda, 100.f * float(maior) / n, 100.f * float(alem) / n, zTipico, lim));
     }
     coberturaNova = true;
-    if (invertidaConhecida)
+    // Tela plana uniforme (ex.: carregamento com tudo 0.0 ou 1.0): nao vira a deteccao de Z invertido nem corrompe estado
+    if (invertidaConhecida || cobertura <= 0.05f)
         return;
     const bool agora = baixos * 2 > int(kBrutosW * kBrutosH);
     contraInvertida = agora != invertida ? contraInvertida + 1 : 0;
@@ -539,6 +540,40 @@ void RayRegen::MedePontos(bool invertidaConhecida)
         invertida = agora;
         contraInvertida = 0;
     }
+}
+
+void RayRegen::AmostraProf(ID3D12GraphicsCommandList* c, Descritores& desc, ID3D12Device* d, Tex& dist)
+{
+    if (!brutos.r)
+    {
+        brutos.Cria(d, kBrutosW, kBrutosH, DXGI_FORMAT_R32G32_FLOAT, L"ray regeneration: pontos da profundidade");
+        D3D12_HEAP_PROPERTIES hp{};
+        hp.Type = D3D12_HEAP_TYPE_READBACK;
+        D3D12_RESOURCE_DESC rd{};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        rd.Width = UINT64(256) * kBrutosH;
+        rd.Height = 1;
+        rd.DepthOrArraySize = rd.MipLevels = 1;
+        rd.SampleDesc.Count = 1;
+        rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        Ck(d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&brutosLeitura)), "buffer(pontos da profundidade)");
+    }
+    MedePontos(false);
+    const auto antes = dist.estado;
+    dist.Para(c, SRV);
+    brutos.Para(c, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    struct { UINT gw, gh, p0, p1; } kb{kBrutosW, kBrutosH, 0, 0};
+    pBrutos.Roda(c, desc, d, {{dist.r.Get(), dist.fmt}, {dist.r.Get(), dist.fmt}}, {{brutos.r.Get(), brutos.fmt}}, &kb, (kBrutosW + 7) / 8, (kBrutosH + 7) / 8);
+    brutos.Para(c, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    D3D12_TEXTURE_COPY_LOCATION de{}, para{};
+    de.pResource = brutos.r.Get();
+    de.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    para.pResource = brutosLeitura.Get();
+    para.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    para.PlacedFootprint.Footprint = {DXGI_FORMAT_R32G32_FLOAT, kBrutosW, kBrutosH, 1, 256};
+    c->CopyTextureRegion(&para, 0, 0, 0, &de, nullptr);
+    dist.Para(c, antes);
+    brutosGravados = true;
 }
 
 // a medida do quadro anterior (kMede): somas dos blocos -> fracao de ruido -> amplitude automatica (media movel, ~20 quadros)

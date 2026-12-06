@@ -18,6 +18,7 @@ class Captura
     bool Inicia(HWND alvo, bool hdr);
     void Para();
     bool Ativa() const;
+    bool Hdr() const { return hdr; }
     HWND Alvo() const { return alvo; }
     HANDLE EventoQuadro() const { return evento; }
 

@@ -34,16 +34,18 @@ class Rede
     // pequena: a rede pequena da 310.9.16 (runtime\pequena + os assets da grande, montados por hardlink na 1a vez)
     bool Inicia(Gpu& g, const std::wstring& pasta, bool pequena = false);
     void Encerra();
-    bool Pronta() const { return ctx != nullptr && !falhou; }
+    bool Pronta() const { return slots[0].ctx != nullptr && !falhou; }
 
     // grava na lista do overlay a copia do quadro que a rede vai ver (o overlay sobrescreve o dele no quadro seguinte).
-    // So com a rede livre (sem trabalho em voo).
+    // So com o proximo slot de envio livre.
     void CopiaEntrada(ID3D12GraphicsCommandList* c, Tex& fed);
     // manda a rede na fila dela depois que a fila do overlay chegar em `valorOverlay` (a copia da entrada e quem leu a
     // resposta anterior ja passaram): entrada -> HIP -> saida copiada para Resposta()
     bool Envia(ID3D12Fence* cercaOverlay, UINT64 valorOverlay, const ParamsRede& p);
-    bool EmVoo() const { return emVoo; }
-    bool Chegou() const { return emVoo && cerca->GetCompletedValue() >= valorJob; } // sem esperar
+    bool EmVoo() const { return slots[colIdx].emVoo; }
+    bool Ocupada() const { return slots[envIdx].emVoo; }
+    int NumInstancias() const { return numSlots; }
+    bool Chegou() const { return slots[colIdx].emVoo && cerca->GetCompletedValue() >= slots[colIdx].valorJob; } // sem esperar
     // espera a resposta ate `ms` (INFINITE = sem prazo); false = nao chegou (a rede segue em voo e o quadro sai sem ela)
     bool EsperaChegar(DWORD ms = INFINITE);
     // ha quanto tempo a GPU esta com o trabalho em voo sem terminar (0 sem trabalho ou com a resposta ja pronta)
@@ -52,8 +54,8 @@ class Rede
     void Aposenta();
     // espera e descarta o trabalho em voo (troca de tamanho, encerramento)
     void Descarta();
-    Tex& Entrada() { return entrada; }   // o quadro que a rede viu (estado COMMON fora das listas)
-    Tex& Resposta() { return resposta; } // a ultima resposta (estado COMMON fora das listas)
+    Tex& Entrada() { return slots[colIdx].entrada; }   // o quadro da resposta sendo colhida (estado COMMON fora das listas)
+    Tex& Resposta() { return slots[colIdx].resposta; } // a resposta sendo colhida (estado COMMON fora das listas)
 
     // historico da propria rede (DLSS5_TEMPORAL_MODE=1 no ambiente, lido pelo runtime ao carregar): a entrada de historico
     // da rede recebe a resposta anterior trazida pelo movimento. As guias: movimento (RG32F, pixels da entrada ate o quadro
@@ -76,15 +78,25 @@ class Rede
 
   private:
     bool Erro(int32_t s, const char* onde);
-    bool Prepara(ID3D12GraphicsCommandList* c, const ParamsRede& p);
+    bool Prepara(int s, ID3D12GraphicsCommandList* c, const ParamsRede& p);
     ID3D12Device* dev = nullptr;
     ComPtr<ID3D12CommandQueue> fila;
     ComPtr<ID3D12Fence> cerca;
     HANDLE evento = nullptr;
-    UINT64 valor = 0, valorJob = 0;
-    ComPtr<ID3D12CommandAllocator> al[2];
-    ComPtr<ID3D12GraphicsCommandList> cl[2];
-    Tex entrada, resposta;
+    UINT64 valor = 0;
+    ComPtr<ID3D12CommandAllocator> al[4];
+    ComPtr<ID3D12GraphicsCommandList> cl[4];
+    struct Slot
+    {
+        void* ctx = nullptr;
+        LmxxfNrJob job{};
+        Tex entrada, resposta;
+        UINT64 valorJob = 0;
+        ULONGLONG enviadoEm = 0;
+        bool emVoo = false;
+    };
+    Slot slots[2]{};
+    int numSlots = 1, envIdx = 0, colIdx = 0;
     Tex guiaMov, guiaProf;
     bool usaMov = false, usaProf = false, avisouGuias = false;
     HMODULE mod = nullptr;
@@ -93,10 +105,6 @@ class Rede
     int32_t (*setForcaHist)(void*, float) = nullptr;
     int32_t (*setRecorteHist)(void*, float) = nullptr;
     LmxxfNrApi api{};
-    void* ctx = nullptr;
-    LmxxfNrJob job{};
-    bool emVoo = false;
-    ULONGLONG enviadoEm = 0; // GetTickCount64 do Envia em voo
     bool falhou = false;
     UINT64 quadro = 0;
     std::wstring assets;

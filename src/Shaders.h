@@ -198,14 +198,26 @@ void GravaInteiro(uint2 p, float3 l, float folga)
         dstProxy[p] = float4(saturate(1.0 / max(folga, 1e-3)), 0.0, 0.0, 1.0);
 }
 
-// HDR10 -> scRGB (1 = 80 nits): SMPTE ST 2084 inversa e BT.2020 -> BT.709 (BT.2087)
-float3 PqParaScRgb(float3 c)
+// HDR10 -> scRGB (1 = 80 nits): SMPTE ST 2084 inversa, BT.2020 -> BT.709 (BT.2087) e compressao de gamut
+// preservando luminancia e matiz (sem cortar canais negativos fora de Rec.709 antes da ponte)
+float3 PqParaScRgbCom(float3 c, bool studio)
 {
+    if (studio)
+        c = (c - (64.0 / 1023.0)) * (1023.0 / 876.0);
     const float m1 = 2610.0 / 16384.0, m2 = 2523.0 / 32.0, c1 = 3424.0 / 4096.0, c2 = 2413.0 / 128.0, c3 = 2392.0 / 128.0;
     const float3 e = pow(saturate(c), 1.0 / m2);
-    const float3 n = pow(max(e - c1, 0.0) / (c2 - c3 * e), 1.0 / m1) * (10000.0 / 80.0);
-    return float3(dot(n, float3(1.660491, -0.587641, -0.072850)), dot(n, float3(-0.124550, 1.132900, -0.008349)),
-                  dot(n, float3(-0.018151, -0.100579, 1.118730)));
+    const float3 b2020 = pow(max(e - c1, 0.0) / (c2 - c3 * e), 1.0 / m1) * (10000.0 / 80.0);
+    float3 n = float3(dot(b2020, float3(1.660491, -0.587641, -0.072850)),
+                      dot(b2020, float3(-0.124550, 1.132900, -0.008349)),
+                      dot(b2020, float3(-0.018151, -0.100579, 1.118730)));
+    const float Y = max(Lum(n), 0.0);
+    if (Min3(n) < 0.0 && Y > 1e-6)
+    {
+        const float t = saturate(max(max(-n.r / max(Y - n.r, 1e-6), -n.g / max(Y - n.g, 1e-6)),
+                                     -n.b / max(Y - n.b, 1e-6)));
+        n = lerp(n, Y.xxx, t);
+    }
+    return max(n, 0.0);
 }
 
 [numthreads(8, 8, 1)] void CSInteiro(uint2 p : SV_DispatchThreadID)
@@ -217,11 +229,11 @@ float3 PqParaScRgb(float3 c)
     if (passa & 1) { GravaInteiro(p, hdr != 0 && ponte == 1 ? SoftKneeInv(c.rgb) : c.rgb, 1.0); return; }
     // HDR: scRGB dividido pelo branco de papel; SDR: sRGB -> linear (ponte 3: e desfaz a curva do jogo, luz de cena)
     float3 l = hdr ? max(c.rgb, 0.0) / escala : Linear(saturate(c.rgb));
-    // captura da API: o back buffer vem como o jogo o escreveu, nao no formato que a tela pediu. 1 = sRGB (jogo SDR, mesmo com o
-    // monitor em HDR); 2 = HDR10; 3 = linear num monitor SDR
+    // captura da API/buffer: o back buffer vem como o jogo o escreveu, nao no formato que a tela pediu.
+    // 1 = sRGB (jogo SDR, mesmo com o monitor em HDR); 2 = HDR10 PQ Full; 3 = linear num monitor SDR; 4 = HDR10 PQ Studio
     const uint entrada = passa >> 1;
     if (entrada == 1) l = Linear(saturate(c.rgb));
-    else if (entrada == 2) l = max(PqParaScRgb(c.rgb), 0.0) / escala;
+    else if (entrada == 2 || entrada == 4) l = PqParaScRgbCom(c.rgb, entrada == 4) / escala;
     else if (entrada == 3) l = saturate(c.rgb);
     float folga = 1.0;
     if (ponte == 3)
@@ -251,7 +263,7 @@ float3 PqParaScRgb(float3 c)
 {
     if (p.x >= dw || p.y >= dh) return;
     float2 esc = float2(fw, fh) / float2(dw, dh);
-    int n = clamp((int)ceil(max(esc.x, esc.y)), 1, 6);
+    int n = clamp((int)ceil(max(esc.x, esc.y)), 1, 12);
     float2 base = float2(p) * esc;
     const bool sanduiche = hdr != 0 && ponte == 1; // a cadeia trabalha na tela SDR equivalente (joelho por amostra)
     float4 a = 0;
@@ -317,6 +329,33 @@ float3 CatmullRom(Texture2D<float4> t, float2 uv, float2 tam)
     r += t.SampleLevel(s, float2(t12.x, t3.y), 0).rgb * w12.x * w3.y;
     r += t.SampleLevel(s, float2(t3.x, t3.y), 0).rgb * w3.x * w3.y;
     return r;
+}
+
+// Upscale guiado por bordas (Joint Bilateral usando o quadro nativo vs proxy reduzido fed): preserva fios de cabelo e bordas de 1 px sem vazar halo
+float3 UpscaleGuiado(float3 oLin, float2 uv, float2 tam)
+{
+    float2 pos = uv * tam - 0.5;
+    int2 base = int2(floor(pos));
+    float2 f = pos - float2(base);
+    int2 lim = int2(tam) - 1;
+    float3 g0 = Srgb(saturate(oLin));
+    float3 sumE = 0;
+    float sumW = 0;
+    [unroll] for (int dy = 0; dy <= 1; ++dy)
+        [unroll] for (int dx = 0; dx <= 1; ++dx)
+        {
+            int2 q = clamp(base + int2(dx, dy), int2(0, 0), lim);
+            float ws = (dx == 0 ? 1.0 - f.x : f.x) * (dy == 0 ? 1.0 - f.y : f.y);
+            float3 gq = fed.Load(int3(q, 0)).rgb;
+            float3 diff = g0 - gq;
+            float wr = exp(-dot(diff, diff) * 48.0);
+            float w = ws * wr;
+            sumE += edicao.Load(int3(q, 0)).rgb * w;
+            sumW += w;
+        }
+    if (sumW > 1e-4)
+        return sumE / sumW;
+    return CatmullRom(edicao, uv, tam);
 }
 
 // valor de saida: SDR em sRGB (UNORM); HDR em scRGB. A gradacao do modelo roda em valores de tela [0,1]:
@@ -388,7 +427,7 @@ float3 CorPorMatiz(float3 c)
         if (dw == fw && dh == fh)
             e = edicao.Load(int3(p, 0)).rgb;
         else
-            e = CatmullRom(edicao, (float2(p) + 0.5) / float2(fw, fh), float2(dw, dh));
+            e = UpscaleGuiado(o, (float2(p) + 0.5) / float2(fw, fh), float2(dw, dh));
     }
     // o resultado parte do quadro com o mesmo ajuste que a rede viu; o lado "original" fica intacto
     const float3 base = PreAjuste(o, TelaDe(o, hdr != 0 && sanduiche == 0, filmica != 0), preLuz, preSombra, preLimiar,
@@ -509,10 +548,10 @@ float Radial(float z, float2 uv)
 // guias do historico da propria rede (DLSS5_TEMPORAL_MODE=1, LmxxfNrSetHistoryGuides): o runtime traz a resposta anterior
 // da rede ate este quadro pelo movimento e a da como a entrada de historico dela (a mistura e a cabeca de historico do
 // bloco 70 que decide). modo 0: parado (movimento zero); 1: a textura (xy = pixels da rede ate o quadro do envio anterior,
-// w < 0,5 = o caminho saiu da imagem); 2: sem historico (NaN: o runtime descarta o pixel). Profundidade: 1 / (1 + distancia)
-// (maior = mais perto), so com a distancia do jogo.
+// w < 0,5 = o caminho saiu da imagem); 2: sem historico (NaN: o runtime descarta o pixel).
+// Profundidade: temDist 1 = distancia radial pronta (Buffer); temDist 2 = buffer Z cru da GPU (Captura da API).
 inline const char* Guias = R"(
-cbuffer C : register(b0) { uint w; uint h; uint modo; uint temDist; };
+cbuffer C : register(b0) { uint w; uint h; uint modo; uint temDist; uint profW; uint profH; uint invProf; uint padG; };
 Texture2D<float4> mov : register(t0);
 Texture2D<float> dist : register(t1);
 RWTexture2D<float2> guiaMov : register(u0);
@@ -530,7 +569,21 @@ RWTexture2D<float> guiaProf : register(u1);
     else if (modo != 0)
         v = float2(nan, nan);
     guiaMov[p] = v;
-    guiaProf[p] = temDist ? 1.0 / (1.0 + max(dist.Load(int3(p, 0)), 0.0)) : 0.0;
+    float gp = 0.0;
+    if (temDist == 1)
+        gp = 1.0 / (1.0 + max(dist.Load(int3(p, 0)), 0.0));
+    else if (temDist == 2 && profW > 0 && profH > 0)
+    {
+        const uint2 qp = min(uint2((float2(p) + 0.5) * float2(profW, profH) / float2(w, h)), uint2(profW - 1, profH - 1));
+        const float raw = dist.Load(int3(qp, 0));
+        if (isfinite(raw))
+        {
+            const float denom = max(invProf ? raw : 1.0 - raw, 1e-5);
+            const float z = min(0.1 / denom, 1e6);
+            gp = 1.0 / (1.0 + z);
+        }
+    }
+    guiaProf[p] = gp;
 }
 )";
 

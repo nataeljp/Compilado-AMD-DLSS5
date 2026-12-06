@@ -390,7 +390,9 @@ __declspec(dllexport) int32_t LmxxfNrGetApi(uint32_t abi, LmxxfNrApi *out) {
     if (!out || abi != LMXXF_NR_ABI_VERSION) return LMXXF_NR_UNSUPPORTED_ABI;
     if (!U.struct_size) {
         HMODULE self; GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)&LmxxfNrGetApi, &self);
-        HMODULE inner = LoadLibraryW((dirOf(self) + L"\\lmxxf_upstream.dll").c_str());
+        const char* useVk = std::getenv("DLSS5_VULKAN");
+        const wchar_t* dllName = (useVk && useVk[0] == '1') ? L"\\lmxxf_vulkan.dll" : L"\\lmxxf_upstream.dll";
+        HMODULE inner = LoadLibraryW((dirOf(self) + dllName).c_str());
         if (!inner) return LMXXF_NR_UNAVAILABLE;
         auto get = (int32_t (*)(uint32_t, up::Api *))GetProcAddress(inner, "LmxxfNrGetApi");
         U.struct_size = sizeof U;

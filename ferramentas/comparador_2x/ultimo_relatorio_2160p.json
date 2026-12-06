@@ -1,0 +1,105 @@
+{
+  "contexto": "2x.png + 2xb.png | Padrão NVIDIA 4K 2X (modelo=0, ponte=-1, passes=2, 2160p)",
+  "resolucao_analise": "1843x4320",
+  "overlay_ativo": true,
+  "atividade_overlay_255": 20.653,
+  "geral": {
+    "psnr_overlay_vs_nvidia_db": 20.16,
+    "psnr_original_vs_nvidia_db": 21.31,
+    "rmse_255": 25.03,
+    "mae_255": 19.56,
+    "deltaE_overlay_vs_nvidia": 10.03,
+    "deltaE_original_vs_nvidia": 10.37,
+    "corr_edicao": 0.513,
+    "ganho_edicao": 0.651
+  },
+  "vetor_delta": {
+    "pele_microcontraste": 0.113,
+    "pele_subsurface": -0.069,
+    "fios_finos": 0.372,
+    "nitidez_bordas": 0.369,
+    "ruido_residual": 0.347,
+    "brilho_especular": -0.068,
+    "luz_global": -0.001,
+    "sombras": -0.007,
+    "cor_saturacao": 0.009
+  },
+  "blackbox_abc": {
+    "lost_A_para_B_pct": 24.0,
+    "recovered_B_para_C_pct": 66.8,
+    "aligned_B_inter_C_pct": 65.1,
+    "invented_em_C_pct": 85.8,
+    "shift_global_pct": 9.6
+  },
+  "luz": {
+    "L_original": 32.6,
+    "L_nvidia": 33.06,
+    "L_overlay": 32.95,
+    "delta_L_overlay_menos_nvidia": -0.1,
+    "corr_grande_escala": 0.502,
+    "ganho_grande_escala": 0.715
+  },
+  "sombras": {
+    "L_original": 13.17,
+    "L_nvidia": 17.36,
+    "L_overlay": 16.66,
+    "delta_L": -0.71,
+    "p10_original": 7.37,
+    "p10_nvidia": 10.97,
+    "p10_overlay": 6.57,
+    "delta_p10": -4.4
+  },
+  "meios_tons": {
+    "L_original": 42.88,
+    "L_nvidia": 41.31,
+    "L_overlay": 42.18,
+    "delta_L": 0.87,
+    "p50_nvidia": 30.68,
+    "p50_overlay": 31.98
+  },
+  "realces_e_reflexos": {
+    "L_claros_original": 75.46,
+    "L_claros_nvidia": 68.14,
+    "L_claros_overlay": 64.61,
+    "delta_L_claros": -3.53,
+    "p90_nvidia": 57.43,
+    "p90_overlay": 59.47,
+    "delta_p90": 2.04,
+    "p99_nvidia": 82.78,
+    "p99_overlay": 77.15,
+    "delta_p99": -5.62,
+    "top3_reflexo_original": 83.38,
+    "top3_reflexo_nvidia": 77.83,
+    "top3_reflexo_overlay": 71.03,
+    "delta_top3_reflexo": -6.8
+  },
+  "cor": {
+    "croma_original": 17.28,
+    "croma_nvidia": 13.0,
+    "croma_overlay": 13.86,
+    "delta_croma": 0.86,
+    "croma_sombra_ov_nv": 1.79,
+    "croma_medio_ov_nv": 0.37,
+    "croma_claro_ov_nv": -1.25,
+    "desvio_rgb_255": [
+      1.63,
+      -0.46,
+      -1.7
+    ]
+  },
+  "detalhes": {
+    "fino_original": 4.627,
+    "fino_nvidia": 3.316,
+    "fino_overlay": 4.603,
+    "razao_fino_ov_nv": 1.388,
+    "corr_fino": 0.389,
+    "ganho_fino": 0.313,
+    "definicao_original": 4.967,
+    "definicao_nvidia": 4.551,
+    "definicao_overlay": 5.356,
+    "razao_definicao_ov_nv": 1.177,
+    "corr_definicao": 0.47,
+    "ganho_definicao": 0.492,
+    "razao_bordas_ov_nv": 1.388
+  }
+}

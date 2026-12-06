@@ -29,6 +29,33 @@ inline int TesteSemVram()
     return v;
 }
 
+inline UINT64 BytesTex(ID3D12Device* d, const D3D12_RESOURCE_DESC& rd)
+{
+    return d ? d->GetResourceAllocationInfo(0, 1, &rd).SizeInBytes : 0;
+}
+
+// Pressao real de VRAM: acima de 88% do orcamento ou menos de 384 MB de folga apos a alocacao
+inline bool PressaoVram(ID3D12Device* d, UINT64 bytesNovos = 0)
+{
+    if (TesteSemVram() >= 2)
+        return true;
+    if (!d)
+        return false;
+    Microsoft::WRL::ComPtr<IDXGIFactory4> f;
+    Microsoft::WRL::ComPtr<IDXGIAdapter3> a;
+    DXGI_QUERY_VIDEO_MEMORY_INFO i{};
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&f))) || FAILED(f->EnumAdapterByLuid(d->GetAdapterLuid(), IID_PPV_ARGS(&a))) ||
+        FAILED(a->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &i)) || i.Budget == 0)
+        return false;
+    if (i.CurrentUsage >= i.Budget)
+        return true;
+    const UINT64 usado = i.CurrentUsage + bytesNovos;
+    if (usado >= (i.Budget * 94) / 100)
+        return true;
+    const UINT64 folga = i.Budget > i.CurrentUsage ? (i.Budget - i.CurrentUsage) : 0;
+    return folga < bytesNovos + (UINT64(256) << 20);
+}
+
 inline void TextoVramJogo(ID3D12Device* d, char* texto, size_t n)
 {
     texto[0] = 0;

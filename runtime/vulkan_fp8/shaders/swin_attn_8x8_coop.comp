@@ -1,0 +1,147 @@
+#version 450
+#extension GL_KHR_memory_scope_semantics : enable
+#extension GL_KHR_cooperative_matrix : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_EXT_shader_8bit_storage : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+
+// 8x8 window attention using hardware CoopMatrix 16x16x16 FP16 WMMA!
+// 1 workgroup (128 threads = 4 Wave32 subgroups) per (window, head).
+// Subgroup s in 0..3 handles 16 query tokens (qBase = s * 16).
+// Q[64,32] * K^T[32,64] -> Scores[64,64] -> CustomExp + Norm -> P[64,64] * V[64,32] -> AV[64,32]
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InQKV { uint8_t qkv[]; } bufQKV; // [tokens][3][C]
+layout(set = 0, binding = 1) readonly buffer RelBias { float b[]; } bufBias; // head*4096 + q*64 + k
+layout(set = 0, binding = 2) writeonly buffer OutAV { uint8_t av[]; } bufAV; // [tokens][C]
+layout(push_constant) uniform PC { uint windows; uint C; uint biasOffset; } pc;
+
+float Fp8ToFloat(uint8_t u8) {
+    uint u = uint(u8);
+    uint s = (u & 0x80u) << 24;
+    uint e = (u >> 3) & 0x0fu;
+    uint m = u & 0x07u;
+    if (e == 0u) {
+        if (m == 0u) return uintBitsToFloat(s);
+        float f = float(m) * (1.0 / 512.0);
+        return s != 0u ? -f : f;
+    }
+    if (e == 15u && m == 7u) return uintBitsToFloat(s | 0x7fc00000u);
+    return uintBitsToFloat(s | ((e + 120u) << 23) | (m << 20));
+}
+
+uint FloatToFp8E4M3(float x) {
+    uint b = floatBitsToUint(x);
+    uint s = (b >> 24) & 0x80u;
+    float ax = abs(x);
+    if (ax >= 448.0) return s | 0x7eu;
+    if (ax < 0.0009765625) return s;
+    if (ax < 0.015625) {
+        float scaled = ax * 512.0;
+        uint q = uint(scaled);
+        float r = scaled - float(q);
+        if (r > 0.5 || (r == 0.5 && (q & 1u) != 0u)) ++q;
+        if (q >= 8u) return s | 0x08u;
+        return s | q;
+    }
+    uint ab = b & 0x7fffffffu;
+    int exp = int((ab >> 23) & 0xffu) - 127 + 7;
+    uint mant = ab & 0x7fffffu;
+    uint qm = mant >> 20;
+    uint rem = mant & 0xfffffu;
+    if (rem > 0x80000u || (rem == 0x80000u && (qm & 1u) != 0u)) {
+        ++qm;
+        if (qm >= 8u) { qm = 0u; ++exp; }
+    }
+    if (exp >= 15 && qm >= 7u) return s | 0x7eu;
+    return s | (uint(exp) << 3) | qm;
+}
+
+shared float16_t sQ[64 * 40];   // 64 x 32 (+8 pad)
+shared float16_t sK[64 * 40];   // 64 x 32 (+8 pad)
+shared float16_t sV[64 * 40];   // 64 x 32 (+8 pad)
+shared float sScores[64 * 64];  // 64 x 64 f32 scores -> P in sP
+shared float16_t sP[64 * 72];   // 64 x 64 (+8 pad)
+
+void main() {
+    uint wg = gl_WorkGroupID.x;
+    uint heads = pc.C / 32u;
+    uint head = wg % heads;
+    uint win = wg / heads;
+    if (win >= pc.windows) return;
+
+    uint tid = gl_LocalInvocationIndex; // 0..127
+    uint tokBase = win * 64u;
+
+    // Cooperative load Q, K, V (64 * 32 = 2048 elements = 16 per thread)
+    for (uint i = tid; i < 2048u; i += 128u) {
+        uint tok = i >> 5u;
+        uint d = i & 31u;
+        uint gTok = tokBase + tok;
+        sQ[tok * 40u + d] = float16_t(Fp8ToFloat(bufQKV.qkv[(gTok * 3u + 0u) * pc.C + head * 32u + d]));
+        sK[tok * 40u + d] = float16_t(Fp8ToFloat(bufQKV.qkv[(gTok * 3u + 1u) * pc.C + head * 32u + d]));
+        sV[tok * 40u + d] = float16_t(Fp8ToFloat(bufQKV.qkv[(gTok * 3u + 2u) * pc.C + head * 32u + d]));
+    }
+    barrier();
+
+    // Subgroup s (0..3) computes 16x64 row-block of Q * K^T via 4 CoopMat 16x16x16 ops
+    uint sg = gl_SubgroupID;
+    uint qBase = sg * 16u;
+    for (uint kb = 0u; kb < 64u; kb += 16u) {
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc =
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+        for (uint kd = 0u; kd < 32u; kd += 16u) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> mQ;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mK;
+            coopMatLoad(mQ, sQ, qBase * 40u + kd, 40u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(mK, sK, kb * 40u + kd, 40u, gl_CooperativeMatrixLayoutColumnMajor);
+            acc = coopMatMulAdd(mQ, mK, acc);
+        }
+        coopMatStore(acc, sScores, qBase * 64u + kb, 64u, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    barrier();
+
+    // Softmax custom exp + FP8 lattice quantize: 64 rows, 2 threads per row (128 threads)
+    uint r = tid >> 1u;
+    uint half_id = tid & 1u;
+    float sum = 0.0;
+    for (uint k = 0u; k < 64u; ++k) {
+        float score = sScores[r * 64u + k] + bufBias.b[pc.biasOffset + head * 4096u + r * 64u + k];
+        float affine = clamp(score * 0.044921875 + 1.30078125, 1.03125, 1.5693359375);
+        uint ah = (floatBitsToUint(affine) >> 13) - 0x1c000u;
+        uint hb = ((ah << 5) + 0x8000u) & 0xffffu;
+        float ev = unpackHalf2x16(hb).x;
+        sum += ev;
+        if (half_id == 0u && k < 32u) sScores[r * 64u + k] = ev;
+        if (half_id == 1u && k >= 32u) sScores[r * 64u + k] = ev;
+    }
+    barrier();
+    float inv = 1.0 / sum;
+    for (uint k = half_id * 32u; k < (half_id + 1u) * 32u; ++k) {
+        float pk = Fp8ToFloat(uint8_t(FloatToFp8E4M3(sScores[r * 64u + k] * inv)));
+        sP[r * 72u + k] = float16_t(pk);
+    }
+    barrier();
+
+    // P[64, 64] * V[64, 32] via CoopMat 16x16x16
+    for (uint db = 0u; db < 32u; db += 16u) {
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc =
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+        for (uint kb = 0u; kb < 64u; kb += 16u) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> mP;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mV;
+            coopMatLoad(mP, sP, qBase * 72u + kb, 72u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(mV, sV, kb * 40u + db, 40u, gl_CooperativeMatrixLayoutRowMajor);
+            acc = coopMatMulAdd(mP, mV, acc);
+        }
+        coopMatStore(acc, sScores, qBase * 32u + db, 32u, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    barrier();
+
+    for (uint i = tid; i < 2048u; i += 128u) {
+        uint tok = i >> 5u;
+        uint d = i & 31u;
+        bufAV.av[(tokBase + tok) * pc.C + head * 32u + d] = uint8_t(FloatToFp8E4M3(sScores[i]));
+    }
+}

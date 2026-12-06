@@ -12,7 +12,6 @@
 #include <wrl/client.h>
 #include <mutex>
 #include <string>
-#include <vector>
 
 namespace dlss5ov {
 
@@ -70,7 +69,7 @@ class ClienteBuffer
     int degradaEd = 0;
     bool corF16 = false;
     static constexpr DWORD kPrazoEspera = 100; // o minimo: o overlay pede mais quando a rede leva mais (cab->prazoEspera)
-    static constexpr uint64_t kQuadrosSuspenso = 60; // depois de 2 estouros seguidos, tantos quadros sem esperar
+    static constexpr uint64_t kQuadrosSuspenso = 30; // depois de 2 estouros seguidos, pausa curta antes de tentar de novo
     static constexpr ULONGLONG kSoltaSemOverlay = 5000; // ms sem o overlay querer quadros ate soltar a memoria de video
     // contadores para o log do modulo (diagnostico do jogo de verdade): quadros, exportados, com edicao aplicada e a idade
     // da edicao aplicada (quadros do jogo desde o quadro em que a rede a fez); esperas (sem atraso), tempo e estouros
@@ -115,7 +114,7 @@ class ClienteBuffer
     void GravaDespejo();
     bool Garante(const EntradasJogo& e);
     void SoltaGeracao();
-    HRESULT CriaResidente(const D3D12_RESOURCE_DESC& rd, D3D12_HEAP_FLAGS fl, D3D12_RESOURCE_STATES estado, Com<ID3D12Resource>& t);
+    HRESULT CriaResidente(const D3D12_RESOURCE_DESC& rd, D3D12_HEAP_FLAGS fl, D3D12_RESOURCE_STATES estado, Com<ID3D12Resource>& t, bool quente = false);
     void NotaFalha(const char* oque, const wchar_t* qual, HRESULT hr);
     std::string erroTex;
     uint32_t foraDoOrcamento = 0;
@@ -184,15 +183,34 @@ class ClienteBuffer
     // so saem quando a cerca local (sinalizada depois de cada lista com os passes daqui) passar do ultimo quadro gravado.
     struct Velho
     {
-        std::vector<Com<ID3D12Pageable>> itens;
+        static constexpr size_t kMaxItens = 36;
+        Com<ID3D12Pageable> itens[kMaxItens];
+        size_t numItens = 0;
         uint64_t valor = 0;
+
+        void Adiciona(Com<ID3D12Pageable>&& r)
+        {
+            if (numItens < kMaxItens)
+                itens[numItens++] = std::move(r);
+        }
+        void Limpa()
+        {
+            for (size_t i = 0; i < numItens; ++i)
+                itens[i].Reset();
+            numItens = 0;
+            valor = 0;
+        }
     };
-    std::vector<Velho> lixeira;
+    static constexpr size_t kMaxLixeira = 16;
+    Velho lixeira[kMaxLixeira] = {};
+    size_t numLixeira = 0;
     Com<ID3D12Fence> cercaLocal;
     uint64_t valorLocal = 0, pendenteLocal = 0;
     uint64_t quadro = 0, pendente = 0;
     std::string erro;
-    std::vector<HANDLE> handles; // nomes da geracao atual (fechados quando ela troca)
+    static constexpr size_t kMaxHandles = 32;
+    HANDLE handles[kMaxHandles] = {};
+    size_t numHandles = 0;
     // movimento acumulado ate cada ancora (quadro exportado): 3 acumuladores em vai-e-volta, na resolucao do MV
     void Esquece();
     Com<ID3D12Resource> acc[3][2];

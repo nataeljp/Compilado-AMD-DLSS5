@@ -36,6 +36,9 @@ class RayRegen
     void Cria(ID3D12Device* d);
     // na lista da entrada, antes da rede: a profundidade e o movimento deste quadro
     void Prepara(ID3D12GraphicsCommandList* c, Descritores& desc, Gpu& gpu, Tex& orig, const EntradaRayRegen& e);
+    // Mede Z invertido e cobertura do buffer hardware (Captura da API) mesmo quando o denoiser esta desligado
+    void AmostraProf(ID3D12GraphicsCommandList* c, Descritores& desc, ID3D12Device* d, Tex& dist);
+    bool Invertida() const { return invertida; }
     // a edicao filtrada (RGBA16F, estado SRV), ou nullptr se o denoiser nao estiver disponivel ou o Prepara nao rodou neste quadro. luz: Temporal.h LuzNaTela
     Tex* Filtra(ID3D12GraphicsCommandList* c, Descritores& desc, Gpu& gpu, const std::wstring& pasta, Tex& edicao, Tex& orig, UINT luz, float forca, float amplitude, const float* params, int vista, UINT vistaW, UINT vistaH);
     // para o painel: de onde vem a profundidade

@@ -105,6 +105,8 @@ void Config::Carrega(const std::wstring& arquivo)
         alturaRede = melhor;
     }
     I("fonte", fonte);
+    I("capturaCor", capturaCor);
+    capturaCor = std::clamp(capturaCor, 0, 2);
     B("sincronizaRedeLenta", sincronizaRedeLenta);
     B("antesDoFsr", antesDoFsr);
     B("antesDoFsrEspera", antesDoFsrEspera);
@@ -200,6 +202,7 @@ std::string Config::Texto() const
     f << "  \"redeCompleta\": " << b(rede.redeCompleta) << ",\n";
     f << "  \"alturaRede\": " << alturaRede << ",\n";
     f << "  \"fonte\": " << fonte << ",\n";
+    f << "  \"capturaCor\": " << capturaCor << ",\n";
     f << "  \"sincronizaRedeLenta\": " << b(sincronizaRedeLenta) << ",\n";
     f << "  \"antesDoFsr\": " << b(antesDoFsr) << ",\n";
     f << "  \"antesDoFsrEspera\": " << b(antesDoFsrEspera) << ",\n";

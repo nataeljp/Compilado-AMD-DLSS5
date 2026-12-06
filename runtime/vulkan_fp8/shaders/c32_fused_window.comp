@@ -1,0 +1,167 @@
+#version 450
+#extension GL_EXT_shader_8bit_storage : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+
+// Fused C32 Swin 8x8 block: 1 workgroup (64 threads = 1 thread per token) per 8x8 window.
+// Zero global intermediate buffers!
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InRas  { uint8_t x[]; } bufIn;
+layout(set = 0, binding = 1) writeonly buffer OutRas { uint8_t y[]; } bufOut;
+layout(set = 0, binding = 2) readonly buffer WExp   { uint8_t w[]; } bufWExp;   // [32, 128]
+layout(set = 0, binding = 3) readonly buffer WCon   { uint8_t w[]; } bufWCon;   // [128, 32]
+layout(set = 0, binding = 4) readonly buffer FScale { float s[]; }   bufFScale; // [32]
+layout(set = 0, binding = 5) readonly buffer WQkv   { uint8_t w[]; } bufWQkv;   // [32, 96]
+layout(set = 0, binding = 6) readonly buffer WProj  { uint8_t w[]; } bufWProj;  // [32, 32]
+layout(set = 0, binding = 7) readonly buffer RBias  { float b[]; }   bufBias;   // [4096]
+layout(set = 0, binding = 8) readonly buffer QScale { float s[]; }   bufQScale; // [1]
+layout(set = 0, binding = 9) readonly buffer AScale { float s[]; }   bufAScale; // [32]
+
+layout(push_constant) uniform PC { uint w; uint h; uint ww; uint hh; uint sx; uint sy; } pc;
+
+float Fp8ToFloat(uint8_t u8) {
+    uint u = uint(u8);
+    uint s = (u & 0x80u) << 24;
+    uint e = (u >> 3) & 0x0fu;
+    uint m = u & 0x07u;
+    if (e == 0u) {
+        if (m == 0u) return uintBitsToFloat(s);
+        float f = float(m) * (1.0 / 512.0);
+        return s != 0u ? -f : f;
+    }
+    if (e == 15u && m == 7u) return uintBitsToFloat(s | 0x7fc00000u);
+    return uintBitsToFloat(s | ((e + 120u) << 23) | (m << 20));
+}
+
+uint FloatToFp8E4M3(float x) {
+    uint b = floatBitsToUint(x);
+    uint s = (b >> 24) & 0x80u;
+    float ax = abs(x);
+    if (ax >= 448.0) return s | 0x7eu;
+    if (ax < 0.0009765625) return s;
+    if (ax < 0.015625) {
+        float scaled = ax * 512.0;
+        uint q = uint(scaled);
+        float r = scaled - float(q);
+        if (r > 0.5 || (r == 0.5 && (q & 1u) != 0u)) ++q;
+        if (q >= 8u) return s | 0x08u;
+        return s | q;
+    }
+    uint ab = b & 0x7fffffffu;
+    int exp = int((ab >> 23) & 0xffu) - 127 + 7;
+    uint mant = ab & 0x7fffffu;
+    uint qm = mant >> 20;
+    uint rem = mant & 0xfffffu;
+    if (rem > 0x80000u || (rem == 0x80000u && (qm & 1u) != 0u)) {
+        ++qm;
+        if (qm >= 8u) { qm = 0u; ++exp; }
+    }
+    if (exp >= 15 && qm >= 7u) return s | 0x7eu;
+    return s | (uint(exp) << 3) | qm;
+}
+
+float Hrtz(float x) {
+    uint b = floatBitsToUint(x);
+    uint a = b & 0x7fffffffu;
+    uint sg = (b >> 16) & 0x8000u;
+    int e = int(a >> 23) - 127;
+    uint h;
+    if (a >= 0x7f800000u) h = sg | 0x7c00u | ((a & 0x7fffffu) != 0u ? 0x200u : 0u);
+    else if (e > 15) h = sg | 0x7bffu;
+    else if (e < -24) h = sg;
+    else if (e < -14) h = sg | (((a & 0x7fffffu) | 0x800000u) >> uint(-e - 1));
+    else h = sg | ((a >> 13) - 0x1c000u);
+    return unpackHalf2x16(h).x;
+}
+
+shared float16_t sK[64][32];
+shared float16_t sV[64][32];
+
+void main() {
+    uint win = gl_WorkGroupID.x;
+    uint nx = pc.ww / 8u;
+    if (win >= nx * (pc.hh / 8u)) return;
+    uint t = gl_LocalInvocationID.x;
+    uint wx = (win % nx) * 8u + (t % 8u);
+    uint wy = (win / nx) * 8u + (t / 8u);
+    bool valid = (wx >= pc.sx && wy >= pc.sy && wx < pc.sx + pc.w && wy < pc.sy + pc.h);
+    uint rx = valid ? (wx - pc.sx) : 0u;
+    uint ry = valid ? (wy - pc.sy) : 0u;
+    uint rasIdx = (ry * pc.w + rx) * 32u;
+
+    float x[32];
+    for (uint i = 0u; i < 32u; ++i)
+        x[i] = valid ? Fp8ToFloat(bufIn.x[rasIdx + i]) : 0.0;
+
+    // FFN: [32 -> 128 -> 32]
+    float conAcc[32];
+    for (uint i = 0u; i < 32u; ++i) conAcc[i] = 0.0;
+    for (uint h = 0u; h < 128u; ++h) {
+        float a = 0.0;
+        for (uint k = 0u; k < 32u; ++k) a += x[k] * Fp8ToFloat(bufWExp.w[k * 128u + h]);
+        float gg = clamp(a, -4.0, 4.0);
+        float poly = gg * (abs(gg) * (-0.055908203125) + 0.447265625) + 0.89453125;
+        float act = Fp8ToFloat(uint8_t(FloatToFp8E4M3(a * poly)));
+        for (uint c = 0u; c < 32u; ++c) conAcc[c] += act * Fp8ToFloat(bufWCon.w[h * 32u + c]);
+    }
+    float feat[32];
+    for (uint c = 0u; c < 32u; ++c)
+        feat[c] = Fp8ToFloat(uint8_t(FloatToFp8E4M3(Hrtz(conAcc[c] + x[c] * bufFScale.s[c]))));
+
+    // QKV + RMSNorm
+    float q[32];
+    float ssQ = 0.0, ssK = 0.0;
+    float kVec[32], vVec[32];
+    for (uint c = 0u; c < 32u; ++c) {
+        float aq = 0.0, ak = 0.0, av = 0.0;
+        for (uint k = 0u; k < 32u; ++k) {
+            float fk = feat[k];
+            aq += fk * Fp8ToFloat(bufWQkv.w[k * 96u + c]);
+            ak += fk * Fp8ToFloat(bufWQkv.w[k * 96u + 32u + c]);
+            av += fk * Fp8ToFloat(bufWQkv.w[k * 96u + 64u + c]);
+        }
+        q[c] = aq; kVec[c] = ak; vVec[c] = av;
+        ssQ += aq * aq; ssK += ak * ak;
+    }
+    float invQ = inversesqrt(max(ssQ, 6.198883056640625e-5)) * bufQScale.s[0];
+    float invK = inversesqrt(max(ssK, 6.198883056640625e-5));
+    for (uint c = 0u; c < 32u; ++c) {
+        q[c] = Fp8ToFloat(uint8_t(FloatToFp8E4M3(q[c] * invQ)));
+        sK[t][c] = float16_t(Fp8ToFloat(uint8_t(FloatToFp8E4M3(kVec[c] * invK))));
+        sV[t][c] = float16_t(Fp8ToFloat(uint8_t(FloatToFp8E4M3(vVec[c]))));
+    }
+    barrier();
+
+    // 8x8 Attention
+    float exArr[64];
+    float sum = 0.0;
+    for (uint k = 0u; k < 64u; ++k) {
+        float dot = 0.0;
+        for (uint d = 0u; d < 32u; ++d) dot += q[d] * float(sK[k][d]);
+        float score = dot + bufBias.b[t * 64u + k];
+        float affine = clamp(score * 0.044921875 + 1.30078125, 1.03125, 1.5693359375);
+        uint ah = (floatBitsToUint(affine) >> 13) - 0x1c000u;
+        uint hb = ((ah << 5) + 0x8000u) & 0xffffu;
+        float ev = unpackHalf2x16(hb).x;
+        exArr[k] = ev;
+        sum += ev;
+    }
+    float invSum = 1.0 / sum;
+    float avVec[32];
+    for (uint d = 0u; d < 32u; ++d) {
+        float acc = 0.0;
+        for (uint k = 0u; k < 64u; ++k) {
+            float pk = Fp8ToFloat(uint8_t(FloatToFp8E4M3(exArr[k] * invSum)));
+            acc += pk * float(sV[k][d]);
+        }
+        avVec[d] = Fp8ToFloat(uint8_t(FloatToFp8E4M3(acc)));
+    }
+
+    if (!valid) return;
+    for (uint c = 0u; c < 32u; ++c) {
+        float acc = 0.0;
+        for (uint k = 0u; k < 32u; ++k) acc += avVec[k] * Fp8ToFloat(bufWProj.w[k * 32u + c]);
+        bufOut.y[rasIdx + c] = uint8_t(FloatToFp8E4M3(Hrtz(acc + feat[c] * bufAScale.s[c])));
+    }
+}

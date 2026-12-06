@@ -328,17 +328,22 @@ void Tex::Cria(ID3D12Device* d, UINT w_, UINT h_, DXGI_FORMAT f, const wchar_t* 
     estado = D3D12_RESOURCE_STATE_COMMON;
     r.Reset();
     const UINT64 bytes = d->GetResourceAllocationInfo(0, 1, &rd).SizeInBytes;
-    // DLSS5_TEX_RAM=1: as grandes na RAM. Medido no 4K: libera 0,3 a 0,5 GB e dobra o tempo por quadro (15 -> 31 ms), por isso nao e o padrao
-    static const bool naRam = GetEnvironmentVariableW(L"DLSS5_TEX_RAM", nullptr, 0) != 0;
+    // Cache automatico em RAM (L0): texturas >= 16 MB sob pressao de VRAM (ou >= 32 MB com DLSS5_TEX_RAM=1) vao
+    // direto para a RAM em vez de expulsar recursos do jogo/rede; entrada e resposta da rede tem prioridade na VRAM
+    static const bool naRam = dlss5ov::QuerRam();
+    const bool quente = nome && (wcsstr(nome, L"entrada da rede") || wcsstr(nome, L"resposta da rede") ||
+                                 wcscmp(nome, L"inteiro") == 0 || wcscmp(nome, L"saida") == 0);
+    const bool prefereRam = (naRam && bytes >= (UINT64(32) << 20)) ||
+                            (!quente && bytes >= (UINT64(16) << 20) && dlss5ov::PressaoVram(d, bytes));
     HRESULT hrRam = E_FAIL;
-    if (bytes >= (UINT64(32) << 20) && naRam)
+    if (prefereRam)
     {
-        D3D12_HEAP_PROPERTIES ram{};
-        ram.Type = D3D12_HEAP_TYPE_CUSTOM;
-        ram.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE;
-        ram.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
+        const D3D12_HEAP_PROPERTIES ram = dlss5ov::HeapDaRam();
         hrRam = d->CreateCommittedResource(&ram, D3D12_HEAP_FLAG_NONE, &rd, estado, nullptr, IID_PPV_ARGS(&r));
-        Log("memoria", Fmt("%s: %u MB %s", nome ? Utf8(nome).c_str() : "textura", unsigned(bytes >> 20), SUCCEEDED(hrRam) ? "na RAM" : "na VRAM (o driver recusou a RAM)"));
+        static int ditosRam = 0;
+        if (ditosRam++ < 24)
+            Log("memoria", Fmt("%s: %u MB %s", nome ? Utf8(nome).c_str() : "textura", unsigned(bytes >> 20),
+                               SUCCEEDED(hrRam) ? "em cache RAM (pressao VRAM)" : "na VRAM (driver recusou RAM)"));
     }
     if (FAILED(hrRam))
     {
@@ -346,23 +351,24 @@ void Tex::Cria(ID3D12Device* d, UINT w_, UINT h_, DXGI_FORMAT f, const wchar_t* 
                                              : d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, estado, nullptr, IID_PPV_ARGS(&r));
         if (hr == E_OUTOFMEMORY)
         {
-            // VRAM cheia: acima do orcamento (o Windows tira de quem usa menos) e, se nem assim, na RAM compartilhada (mais lenta).
-            // Antes a falha aqui virava excecao e o overlay desligava
-            const char* onde = "acima do orcamento de VRAM";
-            hr = dlss5ov::TesteSemVram() >= 2
-                     ? E_OUTOFMEMORY
-                     : d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT, &rd, estado, nullptr, IID_PPV_ARGS(&r));
-            if (SUCCEEDED(hr))
-            {
-                ID3D12Pageable* p = r.Get();
-                hr = d->MakeResident(1, &p);
-            }
+            // VRAM cheia: tenta cache em RAM primeiro para nao despejar recursos do jogo com MakeResident;
+            // se o driver recusar L0, recorre a NOT_RESIDENT + MakeResident
+            r.Reset();
+            const D3D12_HEAP_PROPERTIES ram = dlss5ov::HeapDaRam();
+            hr = d->CreateCommittedResource(&ram, D3D12_HEAP_FLAG_NONE, &rd, estado, nullptr, IID_PPV_ARGS(&r));
+            const char* onde = "em cache RAM";
             if (FAILED(hr))
             {
                 r.Reset();
-                const D3D12_HEAP_PROPERTIES ram = dlss5ov::HeapDaRam();
-                hr = d->CreateCommittedResource(&ram, D3D12_HEAP_FLAG_NONE, &rd, estado, nullptr, IID_PPV_ARGS(&r));
-                onde = "na RAM compartilhada";
+                onde = "acima do orcamento de VRAM";
+                hr = dlss5ov::TesteSemVram() >= 2
+                         ? E_OUTOFMEMORY
+                         : d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT, &rd, estado, nullptr, IID_PPV_ARGS(&r));
+                if (SUCCEEDED(hr))
+                {
+                    ID3D12Pageable* p = r.Get();
+                    hr = d->MakeResident(1, &p);
+                }
             }
             if (SUCCEEDED(hr))
                 Log("memoria", Fmt("%s: %u MB %s (a VRAM recusou)", nome ? Utf8(nome).c_str() : "textura", unsigned(bytes >> 20), onde));

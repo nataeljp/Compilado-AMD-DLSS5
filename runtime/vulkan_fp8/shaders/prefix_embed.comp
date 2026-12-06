@@ -1,0 +1,110 @@
+#version 450
+#extension GL_EXT_shader_8bit_storage : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+
+// Prefix embed: RGBA[H, W, 4] (f32) + optional History[H, W, 4] (f32) -> C32[H, W, 32] (fp8)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InRGBA { float rgba[]; } bufIn;
+layout(set = 0, binding = 1) readonly buffer InHist { float hist[]; } bufHist;
+layout(set = 0, binding = 2) readonly buffer Weights { float w[]; } bufW; // block0-ffn.f32 (32x16 at offset 0)
+layout(set = 0, binding = 3) writeonly buffer OutU8 { uint8_t out8[]; } bufOut;
+
+layout(push_constant) uniform PC { uint width; uint height; uint seed; uint temporal; } pc;
+
+uint production_pcg(uint s) {
+    uint w = ((s >> ((s >> 28u) + 4u)) ^ s) * 0x108ef2d9u;
+    return (w >> 22u) ^ w;
+}
+
+float production_uniform(uint s) {
+    uint w = ((s >> ((s >> 28u) + 4u)) ^ s) * 0x108ef2d9u;
+    return float(((w >> 30u) ^ (w >> 8u)) + 1u) * 5.9604644775390625e-8;
+}
+
+float Hrtz(float x) {
+    uint b = floatBitsToUint(x);
+    uint a = b & 0x7fffffffu;
+    uint sg = (b >> 16) & 0x8000u;
+    int e = int(a >> 23) - 127;
+    uint h;
+    if (a >= 0x7f800000u) h = sg | 0x7c00u | ((a & 0x7fffffu) != 0u ? 0x200u : 0u);
+    else if (e > 15) h = sg | 0x7bffu;
+    else if (e < -24) h = sg;
+    else if (e < -14) h = sg | (((a & 0x7fffffu) | 0x800000u) >> uint(-e - 1));
+    else h = sg | ((a >> 13) - 0x1c000u);
+    return unpackHalf2x16(h).x;
+}
+
+uint FloatToFp8E4M3(float x) {
+    uint b = floatBitsToUint(x);
+    uint s = (b >> 24) & 0x80u;
+    float ax = abs(x);
+    if (ax >= 448.0) return s | 0x7eu;
+    if (ax < 0.0009765625) return s;
+    if (ax < 0.015625) {
+        float scaled = ax * 512.0;
+        uint q = uint(scaled);
+        float r = scaled - float(q);
+        if (r > 0.5 || (r == 0.5 && (q & 1u) != 0u)) ++q;
+        if (q >= 8u) return s | 0x08u;
+        return s | q;
+    }
+    uint ab = b & 0x7fffffffu;
+    int exp = int((ab >> 23) & 0xffu) - 127 + 7;
+    uint mant = ab & 0x7fffffu;
+    uint qm = mant >> 20;
+    uint rem = mant & 0xfffffu;
+    if (rem > 0x80000u || (rem == 0x80000u && (qm & 1u) != 0u)) {
+        ++qm;
+        if (qm >= 8u) { qm = 0u; ++exp; }
+    }
+    if (exp >= 15 && qm >= 7u) return s | 0x7eu;
+    return s | (uint(exp) << 3) | qm;
+}
+
+void main() {
+    uint p = gl_GlobalInvocationID.x;
+    uint pixels = pc.width * pc.height;
+    if (p >= pixels) return;
+    uint x = p % pc.width;
+    uint y = p / pc.width;
+
+    uint h = production_pcg((x * 0x8da6b343u) ^ (y * 0xd8163841u) ^ (pc.seed * 0x9e3779b9u) ^ 0x243f6a88u);
+    float a = production_uniform(h * 0xcaa5b80du + 0x21dd796bu);
+    float b = production_uniform(h * 0x2c9277b5u + 0xac564b05u);
+    float c = production_uniform(h * 0x83232c31u + 0x3463e0acu);
+    float d = production_uniform(h * 0xfa6dc5f9u + 0x4712a88eu);
+    float r0 = sqrt(-2.0 * log(a));
+    float r1 = sqrt(-2.0 * log(b));
+    float ct = 6.283185307179586 * c;
+    float dt = 6.283185307179586 * d;
+    float g0 = Hrtz(r0 * cos(ct));
+    float g1 = Hrtz(r1 * cos(dt));
+    float g2 = Hrtz(r1 * sin(dt));
+
+    float red   = Hrtz(Hrtz(Hrtz(bufIn.rgba[p * 4u + 0u]) - 0.5) * 0.125);
+    float green = Hrtz(Hrtz(Hrtz(bufIn.rgba[p * 4u + 1u]) - 0.5) * 0.125);
+    float blue  = Hrtz(Hrtz(Hrtz(bufIn.rgba[p * 4u + 2u]) - 0.5) * 0.125);
+
+    float f[16];
+    f[0] = g1; f[1] = g2; f[2] = green; f[3] = blue;
+    f[4] = g0; f[5] = 1.0; f[6] = 0.0078125; f[7] = 1.0;
+    f[8] = red; f[9] = green; f[10] = 1.0; f[11] = 1.0;
+    f[12] = blue; f[13] = red; f[14] = 1.0; f[15] = 0.0;
+
+    if (pc.temporal != 0u) {
+        f[13] = Hrtz(Hrtz(Hrtz(bufHist.hist[p * 4u + 0u]) - 0.5) * 0.125);
+        f[2]  = Hrtz(Hrtz(Hrtz(bufHist.hist[p * 4u + 1u]) - 0.5) * 0.125);
+        f[3]  = Hrtz(Hrtz(Hrtz(bufHist.hist[p * 4u + 2u]) - 0.5) * 0.125);
+    }
+
+    for (uint col = 0u; col < 32u; ++col) {
+        float acc = 0.0;
+        for (uint k = 0u; k < 16u; ++k) {
+            acc += f[k] * bufW.w[col * 16u + k];
+        }
+        bufOut.out8[p * 32u + col] = uint8_t(FloatToFp8E4M3(Hrtz(acc)));
+    }
+}

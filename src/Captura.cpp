@@ -1,5 +1,6 @@
 #include "Captura.h"
 #include <algorithm>
+#include <cmath>
 #include <dwmapi.h>
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Graphics.Capture.h>
@@ -66,6 +67,24 @@ bool Captura::RetanguloCliente(HWND h, RECT& r)
     if (!ClientToScreen(h, &o))
         return false;
     r = {o.x, o.y, o.x + (c.right - c.left), o.y + (c.bottom - c.top)};
+    // Jogos sem DPI awareness em monitores com escala do Windows (ex.: 150%/200%) podem devolver GetClientRect/GetWindowRect
+    // em escala virtualizada (ex.: metade da tela), enquanto DWMWA_EXTENDED_FRAME_BOUNDS retorna sempre pixels fisicos reais.
+    RECT wr{}, vis{};
+    if (GetWindowRect(h, &wr) && SUCCEEDED(DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &vis, sizeof vis)))
+    {
+        const LONG ww = wr.right - wr.left, wh = wr.bottom - wr.top;
+        const LONG vw = vis.right - vis.left, vh = vis.bottom - vis.top;
+        if (ww > 0 && wh > 0 && vw > 0 && vh > 0 &&
+            ((vw > ww + 32 && double(vw) / double(ww) > 1.15) || (vh > wh + 32 && double(vh) / double(wh) > 1.15)))
+        {
+            const double sx = double(vw) / double(ww), sy = double(vh) / double(wh);
+            const LONG l = vis.left + std::lround(double(r.left - wr.left) * sx);
+            const LONG t = vis.top + std::lround(double(r.top - wr.top) * sy);
+            const LONG w = std::max<LONG>(1, std::lround(double(r.right - r.left) * sx));
+            const LONG ht = std::max<LONG>(1, std::lround(double(r.bottom - r.top) * sy));
+            r = {l, t, std::min(vis.right, l + w), std::min(vis.bottom, t + ht)};
+        }
+    }
     return r.right > r.left && r.bottom > r.top;
 }
 
@@ -76,24 +95,57 @@ bool Captura::Inicia(HWND h, bool hdr_)
     comp11.Reset();
     comp12.Reset();
     cw = ch = 0;
+    const char* etapa = "inicio";
     try
     {
+        etapa = "IsSupported";
         if (!wgc::GraphicsCaptureSession::IsSupported())
         {
             Log("captura", "Windows Graphics Capture nao suportado neste Windows");
             return false;
         }
+        etapa = "CreateForWindow";
         auto interop = winrt::get_activation_factory<wgc::GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
         Ck(interop->CreateForWindow(h, winrt::guid_of<ABI::Windows::Graphics::Capture::IGraphicsCaptureItem>(),
                                     winrt::put_abi(p->item)),
            "CreateForWindow");
+        etapa = "Size";
         p->tamanhoPool = p->item.Size();
-        p->pool = wgc::Direct3D11CaptureFramePool::CreateFreeThreaded(
-            p->dispositivo,
-            hdr ? wdx::DirectXPixelFormat::R16G16B16A16Float : wdx::DirectXPixelFormat::B8G8R8A8UIntNormalized, 2,
-            p->tamanhoPool);
+        if (p->tamanhoPool.Width <= 0 || p->tamanhoPool.Height <= 0)
+        {
+            RECT rc{};
+            if (RetanguloCliente(h, rc))
+                p->tamanhoPool = {int32_t(rc.right - rc.left), int32_t(rc.bottom - rc.top)};
+        }
+        if (p->tamanhoPool.Width <= 0 || p->tamanhoPool.Height <= 0)
+        {
+            Log("captura", "WGC: janela com tamanho vazio (minimizando ou ainda abrindo)");
+            Para();
+            return false;
+        }
+        etapa = "CreateFreeThreaded";
+        const auto pxFmt = hdr ? wdx::DirectXPixelFormat::R16G16B16A16Float : wdx::DirectXPixelFormat::B8G8R8A8UIntNormalized;
+        try
+        {
+            p->pool = wgc::Direct3D11CaptureFramePool::CreateFreeThreaded(p->dispositivo, pxFmt, 2, p->tamanhoPool);
+        }
+        catch (const winrt::hresult_error& e)
+        {
+            // Em algumas configuracoes HDR/DWM o WGC recusa FP16 (E_INVALIDARG); tenta BGRA8 se FP16 falhar
+            if (hdr && e.code() == E_INVALIDARG)
+            {
+                Log("captura", Fmt("WGC recusou FP16 (%dx%d): voltando captura para BGRA8", p->tamanhoPool.Width, p->tamanhoPool.Height));
+                hdr = false;
+                p->pool = wgc::Direct3D11CaptureFramePool::CreateFreeThreaded(
+                    p->dispositivo, wdx::DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, p->tamanhoPool);
+            }
+            else
+                throw;
+        }
         HANDLE ev = evento;
+        etapa = "FrameArrived";
         p->token = p->pool.FrameArrived([ev](auto&&, auto&&) { SetEvent(ev); });
+        etapa = "CreateCaptureSession";
         p->sessao = p->pool.CreateCaptureSession(p->item);
         try
         {
@@ -110,12 +162,15 @@ bool Captura::Inicia(HWND h, bool hdr_)
         {
         }
         p->fechou = false;
+        etapa = "Closed";
         p->item.Closed([this](auto&&, auto&&) { p->fechou = true; });
+        etapa = "StartCapture";
         p->sessao.StartCapture();
     }
     catch (const winrt::hresult_error& e)
     {
-        Log("captura", "WGC: " + winrt::to_string(e.message()));
+        Log("captura", Fmt("WGC (%s, %dx%d, hdr=%d): %s (0x%08lx)", etapa, p->tamanhoPool.Width, p->tamanhoPool.Height,
+                           hdr ? 1 : 0, winrt::to_string(e.message()).c_str(), (unsigned long)e.code()));
         Para();
         return false;
     }
@@ -218,11 +273,21 @@ bool Captura::Pega(Quadro& q)
         if (FAILED(DwmGetWindowAttribute(alvo, DWMWA_EXTENDED_FRAME_BOUNDS, &vis, sizeof vis)) ||
             !RetanguloCliente(alvo, cli))
             return false;
+        if (IsIconic(alvo) || cont.Width < 16 || cont.Height < 16)
+            return false;
+        const LONG vw = vis.right - vis.left, vh = vis.bottom - vis.top;
         LONG x0 = cli.left - vis.left, y0 = cli.top - vis.top;
         LONG w = cli.right - cli.left, h = cli.bottom - cli.top;
-        // o quadro ainda nao cobre a area cliente (minimizando, restaurando, redimensionando): espera o proximo
-        if (IsIconic(alvo) || cont.Width < x0 + w - 2 || cont.Height < y0 + h - 2)
-            return false;
+        // Se cont diferir de vis (carregamento, transicao de tamanho ou diferenca de DPI), mapeia proporcionalmente
+        // sem descartar quadros nem cortar metade da imagem
+        if (vw > 0 && vh > 0 && (std::abs(cont.Width - vw) > 2 || std::abs(cont.Height - vh) > 2))
+        {
+            const double sx = double(cont.Width) / double(vw), sy = double(cont.Height) / double(vh);
+            x0 = std::lround(double(cli.left - vis.left) * sx);
+            y0 = std::lround(double(cli.top - vis.top) * sy);
+            w = std::lround(double(cli.right - cli.left) * sx);
+            h = std::lround(double(cli.bottom - cli.top) * sy);
+        }
         x0 = std::max<LONG>(0, std::min<LONG>(x0, cont.Width - 1));
         y0 = std::max<LONG>(0, std::min<LONG>(y0, cont.Height - 1));
         w = std::min<LONG>(w, cont.Width - x0);

@@ -24,8 +24,10 @@ std::string Rede::UltimoErro()
 std::string Rede::Status()
 {
     char b[2048] = {};
-    if (ctx && api.GetStatus)
-        api.GetStatus(ctx, b, sizeof b);
+    if (slots[colIdx].ctx && api.GetStatus)
+        api.GetStatus(slots[colIdx].ctx, b, sizeof b);
+    else if (slots[0].ctx && api.GetStatus)
+        api.GetStatus(slots[0].ctx, b, sizeof b);
     return b;
 }
 
@@ -114,6 +116,9 @@ bool Rede::Inicia(Gpu& g, const std::wstring& pasta, bool pequena)
 {
     // tamanho livre da rede (ate 3840x2176 de superficie): o tamanho que o overlay entrega e o que a rede roda
     SetEnvironmentVariableW(L"DLSS5_NETWORK_FREE_RES", L"1");
+    // usa modulos -fast.hsaco (C32/C64/Deep/ViT) quando nao houver override explicito no ambiente
+    if (!GetEnvironmentVariableW(L"DLSS5_FAST_NUMERIC", nullptr, 0))
+        SetEnvironmentVariableW(L"DLSS5_FAST_NUMERIC", L"1");
     // o cache de recursos do HIP segura a memoria da rede que ja saiu: em 1080p depois de 2160p, 3271 MB contra 2347 MB sem ele, no
     // mesmo tempo de rede (28 ms). Lido quando o HIP carrega
     SetEnvironmentVariableW(L"GPU_RESOURCE_CACHE_SIZE", L"0");
@@ -169,7 +174,7 @@ bool Rede::Inicia(Gpu& g, const std::wstring& pasta, bool pequena)
         fila->SetName(L"fila da rede");
         Ck(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&cerca)), "CreateFence(rede)");
         evento = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        for (int i = 0; i < 2; ++i)
+        for (int i = 0; i < 4; ++i)
         {
             Ck(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&al[i])), "allocator(rede)");
             Ck(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, al[i].Get(), nullptr, IID_PPV_ARGS(&cl[i])),
@@ -177,23 +182,35 @@ bool Rede::Inicia(Gpu& g, const std::wstring& pasta, bool pequena)
             cl[i]->Close();
         }
     }
-    LmxxfNrCreateInfo ci{};
-    ci.struct_size = sizeof ci;
-    ci.device = g.dev.Get();
-    ci.queue = fila.Get();
-    ci.assets_directory = assets.c_str();
-    if (Erro(api.Create(&ci, &ctx), "Create"))
+    const int desejado = 1;
+    numSlots = 0;
+    envIdx = colIdx = 0;
+    for (int s = 0; s < desejado; ++s)
     {
-        ctx = nullptr;
-        return false;
+        slots[s] = Slot{};
+        LmxxfNrCreateInfo ci{};
+        ci.struct_size = sizeof ci;
+        ci.device = g.dev.Get();
+        ci.queue = fila.Get();
+        ci.assets_directory = assets.c_str();
+        if (Erro(api.Create(&ci, &slots[s].ctx), "Create"))
+        {
+            slots[s].ctx = nullptr;
+            if (s == 0)
+                return false;
+            break;
+        }
+        if (Erro(api.PrepareSession(slots[s].ctx), "PrepareSession"))
+        {
+            api.Destroy(slots[s].ctx);
+            slots[s].ctx = nullptr;
+            if (s == 0)
+                return false;
+            break;
+        }
+        ++numSlots;
     }
-    if (Erro(api.PrepareSession(ctx), "PrepareSession"))
-    {
-        api.Destroy(ctx); // sem isso Pronta() dizia que sim com a sessao incompleta
-        ctx = nullptr;
-        return false;
-    }
-    Log("rede", "runtime pronto: " + Utf8(assets));
+    Log("rede", Fmt("runtime pronto (%d instancias HIP): %s", numSlots, Utf8(assets).c_str()));
     return true;
 }
 
@@ -207,69 +224,89 @@ void Rede::GaranteGuias(UINT w, UINT h)
 
 void Rede::ZeraHistorico()
 {
-    if (ctx && api.ResetHistory)
-        Erro(api.ResetHistory(ctx), "ResetHistory");
+    if (!api.ResetHistory)
+        return;
+    for (int s = 0; s < numSlots; ++s)
+        if (slots[s].ctx)
+            Erro(api.ResetHistory(slots[s].ctx), "ResetHistory");
 }
 
 bool Rede::DefineProfundidade(const std::vector<uint32_t>& blocos)
 {
-    if (!setSkip || !ctx)
+    if (!setSkip || !slots[0].ctx)
         return false;
-    return setSkip(ctx, blocos.empty() ? nullptr : blocos.data(), (uint32_t)blocos.size()) == LMXXF_NR_OK;
+    bool ok = true;
+    for (int s = 0; s < numSlots; ++s)
+        if (slots[s].ctx)
+            ok &= setSkip(slots[s].ctx, blocos.empty() ? nullptr : blocos.data(), (uint32_t)blocos.size()) == LMXXF_NR_OK;
+    return ok;
 }
 
 void Rede::Encerra()
 {
     Descarta();
-    if (ctx)
+    for (int s = 0; s < numSlots; ++s)
     {
-        api.Drain(ctx);
-        api.Destroy(ctx);
-        ctx = nullptr;
+        if (slots[s].ctx)
+        {
+            api.Drain(slots[s].ctx);
+            api.Destroy(slots[s].ctx);
+            slots[s].ctx = nullptr;
+        }
+        slots[s].emVoo = false;
     }
-    emVoo = false;
+    numSlots = 0;
+    envIdx = colIdx = 0;
 }
 
 bool Rede::EsperaChegar(DWORD ms)
 {
-    if (!emVoo || cerca->GetCompletedValue() >= valorJob)
+    Slot& s = slots[colIdx];
+    if (!s.emVoo || cerca->GetCompletedValue() >= s.valorJob)
         return true;
-    Ck(cerca->SetEventOnCompletion(valorJob, evento), "SetEventOnCompletion(rede)");
+    Ck(cerca->SetEventOnCompletion(s.valorJob, evento), "SetEventOnCompletion(rede)");
     WaitForSingleObject(evento, ms);
-    return cerca->GetCompletedValue() >= valorJob;
+    return cerca->GetCompletedValue() >= s.valorJob;
 }
 
 // so enquanto a GPU nao terminou: a resposta pronta que ninguem recolheu ainda (jogo pausado, sem quadro novo) nao e rede parada
 double Rede::MsEmVoo() const
 {
-    return emVoo && enviadoEm && cerca->GetCompletedValue() < valorJob ? double(GetTickCount64() - enviadoEm) : 0.0;
+    const Slot& s = slots[colIdx];
+    return s.emVoo && s.enviadoEm && cerca->GetCompletedValue() < s.valorJob ? double(GetTickCount64() - s.enviadoEm) : 0.0;
 }
 
 void Rede::Descarta()
 {
-    if (!emVoo)
-        return;
-    EsperaChegar();
-    Aposenta();
+    for (int k = 0; k < numSlots; ++k)
+    {
+        if (!slots[colIdx].emVoo)
+            break;
+        EsperaChegar();
+        Aposenta();
+    }
 }
 
 void Rede::CopiaEntrada(ID3D12GraphicsCommandList* c, Tex& fed)
 {
-    if (emVoo)
+    Slot& s = slots[envIdx];
+    if (s.emVoo)
         return;
-    if (entrada.w != fed.w || entrada.h != fed.h || entrada.fmt != fed.fmt)
-        entrada.Cria(dev, fed.w, fed.h, fed.fmt, L"entrada da rede", true, true);
+    if (s.entrada.w != fed.w || s.entrada.h != fed.h || s.entrada.fmt != fed.fmt)
+        s.entrada.Cria(dev, fed.w, fed.h, fed.fmt, L"entrada da rede", true, true);
     const auto antes = fed.estado;
     fed.Para(c, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    entrada.Para(c, D3D12_RESOURCE_STATE_COPY_DEST);
-    c->CopyResource(entrada.r.Get(), fed.r.Get());
-    entrada.Para(c, D3D12_RESOURCE_STATE_COMMON); // a fila da rede pega daqui
+    s.entrada.Para(c, D3D12_RESOURCE_STATE_COPY_DEST);
+    c->CopyResource(s.entrada.r.Get(), fed.r.Get());
+    s.entrada.Para(c, D3D12_RESOURCE_STATE_COMMON); // a fila da rede pega daqui
     fed.Para(c, antes);
 }
 
 bool Rede::Envia(ID3D12Fence* cercaOverlay, UINT64 valorOverlay, const ParamsRede& p)
 {
-    if (!Pronta() || emVoo || !entrada.r)
+    const int idx = envIdx;
+    Slot& s = slots[idx];
+    if (!Pronta() || s.emVoo || !s.entrada.r)
         return false;
     const D3D12_RESOURCE_STATES SRV =
         D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -278,10 +315,9 @@ bool Rede::Envia(ID3D12Fence* cercaOverlay, UINT64 valorOverlay, const ParamsRed
     const bool comMov = setGuias && usaMov && guiaMov.r, comProf = comMov && usaProf && guiaProf.r;
     if (setGuias)
     {
-        const int32_t r = setGuias(ctx, comMov ? guiaMov.r.Get() : nullptr, comProf ? guiaProf.r.Get() : nullptr, 1);
+        const int32_t r = setGuias(s.ctx, comMov ? guiaMov.r.Get() : nullptr, comProf ? guiaProf.r.Get() : nullptr, 1);
         if (r == LMXXF_NR_NOT_IMPLEMENTED)
         {
-            // adaptador novo com um lmxxf_upstream.dll anterior a este branch: o historico fica estatico
             Log("rede", "lmxxf_upstream.dll sem LmxxfNrSetHistoryGuides: o historico da rede fica estatico");
             setGuias = nullptr;
         }
@@ -295,10 +331,9 @@ bool Rede::Envia(ID3D12Fence* cercaOverlay, UINT64 valorOverlay, const ParamsRed
                                     : "historico da rede: guia de movimento entregue ao adaptador");
         }
     }
-    // forca do historico (o adaptador so repassa quando muda)
     if (setForcaHist)
     {
-        const int32_t r = setForcaHist(ctx, std::clamp(p.forcaHistorico, 0.f, 2.f));
+        const int32_t r = setForcaHist(s.ctx, std::clamp(p.forcaHistorico, 0.f, 2.f));
         if (r == LMXXF_NR_NOT_IMPLEMENTED)
         {
             Log("rede", "lmxxf_upstream.dll sem LmxxfNrSetHistoryStrength: forca do historico fixa em 1");
@@ -307,10 +342,9 @@ bool Rede::Envia(ID3D12Fence* cercaOverlay, UINT64 valorOverlay, const ParamsRed
         else if (r != LMXXF_NR_OK)
             Erro(r, "SetHistoryStrength");
     }
-    // recorte do historico pela vizinhanca (o adaptador so repassa quando muda)
     if (setRecorteHist)
     {
-        const int32_t r = setRecorteHist(ctx, std::clamp(p.recorteHistorico, 0.f, 8.f));
+        const int32_t r = setRecorteHist(s.ctx, std::clamp(p.recorteHistorico, 0.f, 8.f));
         if (r == LMXXF_NR_NOT_IMPLEMENTED)
         {
             Log("rede", "lmxxf_upstream.dll sem LmxxfNrSetHistoryClip: historico da rede sem recorte pela vizinhanca "
@@ -320,80 +354,85 @@ bool Rede::Envia(ID3D12Fence* cercaOverlay, UINT64 valorOverlay, const ParamsRed
         else if (r != LMXXF_NR_OK)
             Erro(r, "SetHistoryClip");
     }
+    auto* al0 = al[idx * 2].Get();
+    auto* cl0 = cl[idx * 2].Get();
+    auto* al1 = al[idx * 2 + 1].Get();
+    auto* cl1 = cl[idx * 2 + 1].Get();
     // entrada
-    Ck(al[0]->Reset(), "reset(rede0)");
-    Ck(cl[0]->Reset(al[0].Get(), nullptr), "list(rede0)");
-    entrada.Para(cl[0].Get(), SRV);
-    // o runtime le as guias em NON_PIXEL_SHADER_RESOURCE nas duas listas do trabalho
+    Ck(al0->Reset(), "reset(rede0)");
+    Ck(cl0->Reset(al0, nullptr), "list(rede0)");
+    s.entrada.Para(cl0, SRV);
     if (comMov)
-        guiaMov.Para(cl[0].Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        guiaMov.Para(cl0, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     if (comProf)
-        guiaProf.Para(cl[0].Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    if (!Prepara(cl[0].Get(), p))
+        guiaProf.Para(cl0, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    if (!Prepara(idx, cl0, p))
     {
-        cl[0]->Close();
-        entrada.estado = D3D12_RESOURCE_STATE_COMMON; // a lista nao vai rodar
+        cl0->Close();
+        s.entrada.estado = D3D12_RESOURCE_STATE_COMMON;
         guiaMov.estado = guiaProf.estado = D3D12_RESOURCE_STATE_COMMON;
         return false;
     }
-    entrada.Para(cl[0].Get(), D3D12_RESOURCE_STATE_COMMON);
-    Ck(cl[0]->Close(), "close(rede0)");
-    ID3D12CommandList* l0[] = {cl[0].Get()};
+    s.entrada.Para(cl0, D3D12_RESOURCE_STATE_COMMON);
+    Ck(cl0->Close(), "close(rede0)");
+    ID3D12CommandList* l0[] = {cl0};
     fila->ExecuteCommandLists(1, l0);
     // HIP
-    if (Erro(api.EnqueueHip(ctx, job.handle, fila.Get()), "EnqueueHip"))
+    if (Erro(api.EnqueueHip(s.ctx, s.job.handle, fila.Get()), "EnqueueHip"))
     {
-        api.AbandonJob(ctx, job.handle);
-        emVoo = false;
+        api.AbandonJob(s.ctx, s.job.handle);
+        s.emVoo = false;
         return false;
     }
-    // saida: a resposta do runtime vai para uma textura nossa (o runtime reaproveita a dele no trabalho seguinte)
-    Ck(al[1]->Reset(), "reset(rede1)");
-    Ck(cl[1]->Reset(al[1].Get(), nullptr), "list(rede1)");
-    if (Erro(api.RecordOutputs(ctx, job.handle, cl[1].Get()), "RecordOutputs"))
+    // saida
+    Ck(al1->Reset(), "reset(rede1)");
+    Ck(cl1->Reset(al1, nullptr), "list(rede1)");
+    if (Erro(api.RecordOutputs(s.ctx, s.job.handle, cl1), "RecordOutputs"))
     {
-        cl[1]->Close();
-        api.AbandonJob(ctx, job.handle);
-        emVoo = false;
+        cl1->Close();
+        api.AbandonJob(s.ctx, s.job.handle);
+        s.emVoo = false;
         return false;
     }
-    auto* out = static_cast<ID3D12Resource*>(job.private_output);
+    auto* out = static_cast<ID3D12Resource*>(s.job.private_output);
     const auto d = out->GetDesc();
-    if (resposta.w != d.Width || resposta.h != d.Height || resposta.fmt != d.Format)
-        resposta.Cria(dev, UINT(d.Width), d.Height, d.Format, L"resposta da rede", false);
-    Barreira(cl[1].Get(), out, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    resposta.Para(cl[1].Get(), D3D12_RESOURCE_STATE_COPY_DEST);
-    cl[1]->CopyResource(resposta.r.Get(), out);
-    resposta.Para(cl[1].Get(), D3D12_RESOURCE_STATE_COMMON);
-    Barreira(cl[1].Get(), out, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    if (s.resposta.w != d.Width || s.resposta.h != d.Height || s.resposta.fmt != d.Format)
+        s.resposta.Cria(dev, UINT(d.Width), d.Height, d.Format, L"resposta da rede", false);
+    Barreira(cl1, out, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    s.resposta.Para(cl1, D3D12_RESOURCE_STATE_COPY_DEST);
+    cl1->CopyResource(s.resposta.r.Get(), out);
+    s.resposta.Para(cl1, D3D12_RESOURCE_STATE_COMMON);
+    Barreira(cl1, out, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     if (comMov)
-        guiaMov.Para(cl[1].Get(), D3D12_RESOURCE_STATE_COMMON);
+        guiaMov.Para(cl1, D3D12_RESOURCE_STATE_COMMON);
     if (comProf)
-        guiaProf.Para(cl[1].Get(), D3D12_RESOURCE_STATE_COMMON);
-    Ck(cl[1]->Close(), "close(rede1)");
-    ID3D12CommandList* l1[] = {cl[1].Get()};
+        guiaProf.Para(cl1, D3D12_RESOURCE_STATE_COMMON);
+    Ck(cl1->Close(), "close(rede1)");
+    ID3D12CommandList* l1[] = {cl1};
     fila->ExecuteCommandLists(1, l1);
     Ck(fila->Signal(cerca.Get(), ++valor), "Signal(rede)");
-    valorJob = valor;
-    enviadoEm = GetTickCount64();
+    s.valorJob = valor;
+    s.enviadoEm = GetTickCount64();
+    envIdx = (idx + 1) % numSlots;
     return true;
 }
 
-bool Rede::Prepara(ID3D12GraphicsCommandList* c, const ParamsRede& p)
+bool Rede::Prepara(int idx, ID3D12GraphicsCommandList* c, const ParamsRede& p)
 {
-    if (!Pronta() || emVoo)
+    Slot& s = slots[idx];
+    if (!Pronta() || s.emVoo)
         return false;
     ++quadro;
     LmxxfNrFrameInfo fi{};
     fi.struct_size = sizeof fi;
-    fi.session_id = 1;
+    fi.session_id = uint64_t(idx + 1);
     fi.frame_id = quadro;
     fi.list_generation = quadro;
     fi.command_list = c;
-    fi.color_width = entrada.w;
-    fi.color_height = entrada.h;
-    fi.color = entrada.r.Get();
-    fi.color_state = (uint32_t)entrada.estado;
+    fi.color_width = s.entrada.w;
+    fi.color_height = s.entrada.h;
+    fi.color = s.entrada.r.Get();
+    fi.color_state = (uint32_t)s.entrada.estado;
     fi.model_scale = 1.f;
     fi.transfer_strength = std::clamp(p.detalhe, 0.f, 1.f);
     fi.color_strength = std::clamp(p.cor, 0.f, 1.f);
@@ -402,7 +441,6 @@ bool Rede::Prepara(ID3D12GraphicsCommandList* c, const ParamsRede& p)
     fi.passes = (uint32_t)std::clamp(p.passes, 1, 3);
     if (p.redeCompleta)
         fi.flags |= LMXXF_NR_FRAME_FLAG_FULL_NETWORK;
-    // os controles da NVIDIA (estilo, tom, estrutura, pele, outro): o adaptador os aplica nos pesos do bloco 0
     fi.control_tone = std::clamp(p.tom, -1.f, 4.f);
     fi.control_structure = std::clamp(p.estrutura, -1.f, 4.f);
     fi.control_skin = std::clamp(p.pele, -1.f, 4.f);
@@ -411,28 +449,28 @@ bool Rede::Prepara(ID3D12GraphicsCommandList* c, const ParamsRede& p)
     if (fi.control_tone != 1.f || fi.control_structure != 1.f || fi.control_skin != 1.f || fi.control_other != 1.f ||
         fi.control_style != 1.f)
         fi.flags |= LMXXF_NR_FRAME_FLAG_CONTROLS;
-    // o adaptador ignora FLAG_TEMPORAL/motion/history_reset (adaptador.cpp): o historico da propria rede e o
-    // DLSS5_TEMPORAL_MODE do ambiente, com as guias de LmxxfNrSetHistoryGuides (Envia) e o ResetHistory (ZeraHistorico)
     fi.history_reset = 1;
-    job = {};
-    job.struct_size = sizeof job;
-    if (Erro(api.PrepareFrame(ctx, &fi, &job), "PrepareFrame"))
+    s.job = {};
+    s.job.struct_size = sizeof s.job;
+    if (Erro(api.PrepareFrame(s.ctx, &fi, &s.job), "PrepareFrame"))
         return false;
-    if (Erro(api.RecordInputs(ctx, job.handle, c), "RecordInputs"))
+    if (Erro(api.RecordInputs(s.ctx, s.job.handle, c), "RecordInputs"))
     {
-        api.CancelUnsubmitted(ctx, job.handle);
+        api.CancelUnsubmitted(s.ctx, s.job.handle);
         return false;
     }
-    emVoo = true;
+    s.emVoo = true;
     return true;
 }
 
 void Rede::Aposenta()
 {
-    if (!emVoo)
+    Slot& s = slots[colIdx];
+    if (!s.emVoo)
         return;
-    Erro(api.Retire(ctx, job.handle), "Retire");
-    emVoo = false;
+    Erro(api.Retire(s.ctx, s.job.handle), "Retire");
+    s.emVoo = false;
+    colIdx = (colIdx + 1) % numSlots;
 }
 
 } // namespace ov

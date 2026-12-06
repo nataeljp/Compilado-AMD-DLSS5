@@ -1,0 +1,174 @@
+#version 450
+#extension GL_EXT_shader_8bit_storage : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+
+// Spatial operations for Swin/UNet FP8 tensors:
+// mode 0: Window pack + cyclic shift (raster [H, W, C] -> windows [Nwin, 64, C])
+// mode 1: Window unpack + crop       (windows [Nwin, 64, C] -> raster [H, W, C])
+// mode 2: 2x2 Avg Pool               ([H, W, C] -> [H/2, W/2, C])
+// mode 3: 2x Nearest Upsample + Skip ([H/2, W/2, C] + skip[H, W, C]*scale -> [H, W, C])
+// mode 4: Post70 Merge               (source[H, W, 32]*s0 + skip0[H, W, 32]*s1 -> [H, W, 32])
+// mode 5: Post70 Head                (c32[H, W, 32] * head[3, 32] + rgba*1 + 0.03125? -> RGB f32)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InA { uint8_t a[]; } bufA;
+layout(set = 0, binding = 1) readonly buffer InB { uint8_t b[]; } bufB;
+layout(set = 0, binding = 2) readonly buffer InScale { float s[]; } bufS;
+layout(set = 0, binding = 3) writeonly buffer OutU8 { uint8_t y[]; } bufOut;
+layout(set = 0, binding = 4) readonly buffer InRGBA { float rgba[]; } bufRGBA;
+layout(set = 0, binding = 5) writeonly buffer OutRGB { float rgb[]; } bufRGB;
+
+layout(push_constant) uniform PC {
+    uint mode;
+    uint w;
+    uint h;
+    uint ww;
+    uint hh;
+    uint sx;
+    uint sy;
+    uint C;
+    uint scaleOff;
+} pc;
+
+float Fp8ToFloat(uint8_t u8) {
+    uint u = uint(u8);
+    uint s = (u & 0x80u) << 24;
+    uint e = (u >> 3) & 0x0fu;
+    uint m = u & 0x07u;
+    if (e == 0u) {
+        if (m == 0u) return uintBitsToFloat(s);
+        float f = float(m) * (1.0 / 512.0);
+        return s != 0u ? -f : f;
+    }
+    if (e == 15u && m == 7u) return uintBitsToFloat(s | 0x7fc00000u);
+    return uintBitsToFloat(s | ((e + 120u) << 23) | (m << 20));
+}
+
+uint FloatToFp8E4M3(float x) {
+    uint b = floatBitsToUint(x);
+    uint s = (b >> 24) & 0x80u;
+    float ax = abs(x);
+    if (ax >= 448.0) return s | 0x7eu;
+    if (ax < 0.0009765625) return s;
+    if (ax < 0.015625) {
+        float scaled = ax * 512.0;
+        uint q = uint(scaled);
+        float r = scaled - float(q);
+        if (r > 0.5 || (r == 0.5 && (q & 1u) != 0u)) ++q;
+        if (q >= 8u) return s | 0x08u;
+        return s | q;
+    }
+    uint ab = b & 0x7fffffffu;
+    int exp = int((ab >> 23) & 0xffu) - 127 + 7;
+    uint mant = ab & 0x7fffffu;
+    uint qm = mant >> 20;
+    uint rem = mant & 0xfffffu;
+    if (rem > 0x80000u || (rem == 0x80000u && (qm & 1u) != 0u)) {
+        ++qm;
+        if (qm >= 8u) { qm = 0u; ++exp; }
+    }
+    if (exp >= 15 && qm >= 7u) return s | 0x7eu;
+    return s | (uint(exp) << 3) | qm;
+}
+
+float Hrtz(float x) {
+    uint b = floatBitsToUint(x);
+    uint a = b & 0x7fffffffu;
+    uint sg = (b >> 16) & 0x8000u;
+    int e = int(a >> 23) - 127;
+    uint h;
+    if (a >= 0x7f800000u) h = sg | 0x7c00u | ((a & 0x7fffffu) != 0u ? 0x200u : 0u);
+    else if (e > 15) h = sg | 0x7bffu;
+    else if (e < -24) h = sg;
+    else if (e < -14) h = sg | (((a & 0x7fffffu) | 0x800000u) >> uint(-e - 1));
+    else h = sg | ((a >> 13) - 0x1c000u);
+    return unpackHalf2x16(h).x;
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+
+    if (pc.mode == 0u) {
+        // Window pack + shift: total = ww * hh * C
+        uint total = pc.ww * pc.hh * pc.C;
+        if (idx >= total) return;
+        uint c = idx % pc.C;
+        uint tok = idx / pc.C;
+        uint win = tok / 64u;
+        uint t = tok % 64u;
+        uint wx = (win % (pc.ww / 8u)) * 8u + (t % 8u);
+        uint wy = (win / (pc.ww / 8u)) * 8u + (t / 8u);
+        if (wx < pc.sx || wy < pc.sy || wx >= pc.sx + pc.w || wy >= pc.sy + pc.h) {
+            bufOut.y[idx] = uint8_t(0u);
+            return;
+        }
+        uint rx = wx - pc.sx;
+        uint ry = wy - pc.sy;
+        bufOut.y[idx] = bufA.a[((pc.scaleOff + ry) * pc.w + rx) * pc.C + c];
+    } else if (pc.mode == 1u) {
+        // Window unpack + crop: total = w * h * C
+        uint total = pc.w * pc.h * pc.C;
+        if (idx >= total) return;
+        uint c = idx % pc.C;
+        uint p = idx / pc.C;
+        uint rx = p % pc.w;
+        uint ry = p / pc.w;
+        uint wx = rx + pc.sx;
+        uint wy = ry + pc.sy;
+        uint win = (wy / 8u) * (pc.ww / 8u) + (wx / 8u);
+        uint t = (wy % 8u) * 8u + (wx % 8u);
+        bufOut.y[((pc.scaleOff + ry) * pc.w + rx) * pc.C + c] = bufA.a[idx];
+    } else if (pc.mode == 2u) {
+        // 2x2 Avg Pool: out dims (w, h), in dims (ww = 2*w, hh = 2*h)
+        uint total = pc.w * pc.h * pc.C;
+        if (idx >= total) return;
+        uint c = idx % pc.C;
+        uint p = idx / pc.C;
+        uint ox = p % pc.w;
+        uint oy = p / pc.w;
+        uint ix = ox * 2u;
+        uint iy = oy * 2u;
+        float s = Fp8ToFloat(bufA.a[(iy * pc.ww + ix) * pc.C + c])
+                + Fp8ToFloat(bufA.a[(iy * pc.ww + ix + 1u) * pc.C + c])
+                + Fp8ToFloat(bufA.a[((iy + 1u) * pc.ww + ix) * pc.C + c])
+                + Fp8ToFloat(bufA.a[((iy + 1u) * pc.ww + ix + 1u) * pc.C + c]);
+        bufOut.y[idx] = uint8_t(FloatToFp8E4M3(s * 0.25));
+    } else if (pc.mode == 3u) {
+        // 2x Nearest Upsample + Skip: out dims (w, h), in dims (ww, hh)
+        uint total = pc.w * pc.h * pc.C;
+        if (idx >= total) return;
+        uint c = idx % pc.C;
+        uint p = idx / pc.C;
+        uint ox = p % pc.w;
+        uint oy = p / pc.w;
+        uint ix = min(ox / 2u, pc.ww - 1u);
+        uint iy = min(oy / 2u, pc.hh - 1u);
+        float up = Fp8ToFloat(bufA.a[(iy * pc.ww + ix) * pc.C + c]);
+        float sk = Fp8ToFloat(bufB.b[idx]) * bufS.s[pc.scaleOff + c];
+        bufOut.y[idx] = uint8_t(FloatToFp8E4M3(Hrtz(up + sk)));
+    } else if (pc.mode == 4u) {
+        // Post70 Merge: source * s[0..31] + skip0 * s[32..63]
+        uint total = pc.w * pc.h * 32u;
+        if (idx >= total) return;
+        uint c = idx % 32u;
+        float v0 = Fp8ToFloat(bufA.a[idx]) * bufS.s[pc.scaleOff + c];
+        float v1 = Fp8ToFloat(bufB.b[idx]) * bufS.s[pc.scaleOff + 32u + c];
+        bufOut.y[idx] = uint8_t(FloatToFp8E4M3(Hrtz(v0 + v1)));
+    } else if (pc.mode == 5u) {
+        // Post70 Head: 3x32 linear + color + 0.03125
+        uint pixels = pc.w * pc.h;
+        if (idx >= pixels) return;
+        float rgb[3];
+        for (uint ch = 0u; ch < 3u; ++ch) {
+            float acc = 0.0;
+            for (uint k = 0u; k < 32u; ++k) {
+                acc += Fp8ToFloat(bufA.a[idx * 32u + k]) * bufS.s[pc.scaleOff + ch * 32u + k];
+            }
+            rgb[ch] = acc + bufRGBA.rgba[idx * 4u + ch] + 0.03125;
+        }
+        bufRGB.rgb[idx * 3u + 0u] = rgb[0];
+        bufRGB.rgb[idx * 3u + 1u] = rgb[1];
+        bufRGB.rgb[idx * 3u + 2u] = rgb[2];
+    }
+}

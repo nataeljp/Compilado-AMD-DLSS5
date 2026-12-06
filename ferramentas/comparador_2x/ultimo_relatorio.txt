@@ -1,0 +1,24 @@
+=== RELATÓRIO BLACK-BOX DLSS 5 (A=Original | B=NVIDIA 2X | C=Overlay 2X) ===
+Contexto: Ambas juntas (2x + 2xb) | Ao Vivo (585x1371) | Resolução: 307x720 | Overlay ativo: True (ativ=52.551/255)
+
+[VETOR Δ = g(B, C)  (Overlay vs NVIDIA)]
+  pele/tons  : +0.280 microcontraste | -0.038 subsurface
+  fios/det.  : +0.457 fios finos     | +0.466 bordas | +0.427 ruído
+  luz/refl.  : +0.201 luz global     | +0.214 especular | +0.147 sombras
+  cor        : +0.031 saturação      | RGB(1/255): R=+56.09 G=+48.35 B=+44.71
+
+[DECOMPOSIÇÃO A→B vs A→C]
+  Lost (A→B)        :  15.8%  (detalhes de A atenuados em B)
+  Recovered (B→C)   :  87.5%  (perdidos em B que voltaram em C)
+  Aligned (B∩C)     :  43.9%  (mudança de C alinhada com B)
+  Invented (em C)   :  98.8%  (adição ortogonal/excedente fora de A e B)
+  Shift global      : 144.4%  (peso do deslocamento médio de tom/cor)
+
+[GERAL]
+  PSNR C vs B : 12.59 dB (sem rede A vs B: 21.67 dB) | ΔE: 21.71 | Corr: 0.185 | Ganho: 0.439x
+  Luz L*      : A=32.66 | B=33.12 | C=53.17 | Δ=+20.05
+  Sombras(<25): A=13.52 | B=17.57 | C=32.23 | Δ=+14.66 | p10: B=11.41 C=20.90
+  Meios(25-65): A=42.58 | B=41.00 | C=64.53 | Δ=+23.53
+  Claros(>=65): A=74.85 | B=68.93 | C=94.59 | Δ=+25.66 | Top3% B=76.20 C=97.65
+  Croma C*    : A=17.21 | B=12.98 | C=16.07 | Δ=+3.09
+  Detalhe     : Fino Ov/Nv=1.455x (corr -0.036) | Def Ov/Nv=1.321x | Bordas=1.403x

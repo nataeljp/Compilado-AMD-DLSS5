@@ -1,0 +1,105 @@
+#version 450
+#extension GL_EXT_shader_8bit_storage : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+
+// 8x8 window attention (64 tokens per window, 32 channels per head)
+// Dispatch: (windows * heads, 1, 1), local_size_x = 64 (1 thread per query token q in 0..63)
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InQKV { uint8_t qkv[]; } bufQKV; // [tokens][3][C]
+layout(set = 0, binding = 1) readonly buffer RelBias { float b[]; } bufBias; // offset + head*4096 + q*64 + k
+layout(set = 0, binding = 2) writeonly buffer OutAV { uint8_t av[]; } bufAV; // [tokens][C]
+layout(push_constant) uniform PC { uint windows; uint C; uint biasOffset; } pc;
+
+float Fp8ToFloat(uint8_t u8) {
+    uint u = uint(u8);
+    uint s = (u & 0x80u) << 24;
+    uint e = (u >> 3) & 0x0fu;
+    uint m = u & 0x07u;
+    if (e == 0u) {
+        if (m == 0u) return uintBitsToFloat(s);
+        float f = float(m) * (1.0 / 512.0);
+        return s != 0u ? -f : f;
+    }
+    if (e == 15u && m == 7u) return uintBitsToFloat(s | 0x7fc00000u);
+    uint f32 = s | ((e + 120u) << 23) | (m << 20);
+    return uintBitsToFloat(f32);
+}
+
+uint FloatToFp8E4M3(float x) {
+    uint b = floatBitsToUint(x);
+    uint s = (b >> 24) & 0x80u;
+    float ax = abs(x);
+    if (ax >= 448.0) return s | 0x7eu;
+    if (ax < 0.0009765625) return s;
+    if (ax < 0.015625) {
+        float scaled = ax * 512.0;
+        uint q = uint(scaled);
+        float r = scaled - float(q);
+        if (r > 0.5 || (r == 0.5 && (q & 1u) != 0u)) ++q;
+        if (q >= 8u) return s | 0x08u;
+        return s | q;
+    }
+    uint ab = b & 0x7fffffffu;
+    int exp = int((ab >> 23) & 0xffu) - 127 + 7;
+    uint mant = ab & 0x7fffffu;
+    uint qm = mant >> 20;
+    uint rem = mant & 0xfffffu;
+    if (rem > 0x80000u || (rem == 0x80000u && (qm & 1u) != 0u)) {
+        ++qm;
+        if (qm >= 8u) { qm = 0u; ++exp; }
+    }
+    if (exp >= 15 && qm >= 7u) return s | 0x7eu;
+    return s | (uint(exp) << 3) | qm;
+}
+
+shared float sK[64][32];
+shared float sV[64][32];
+
+void main() {
+    uint wg = gl_WorkGroupID.x;
+    uint heads = pc.C / 32u;
+    uint head = wg % heads;
+    uint win = wg / heads;
+    if (win >= pc.windows) return;
+
+    uint q = gl_LocalInvocationID.x;
+    uint tokBase = win * 64u;
+    uint tokQ = tokBase + q;
+
+    // Load K and V for this window+head into shared memory
+    for (uint d = 0u; d < 32u; ++d) {
+        sK[q][d] = Fp8ToFloat(bufQKV.qkv[(tokQ * 3u + 1u) * pc.C + head * 32u + d]);
+        sV[q][d] = Fp8ToFloat(bufQKV.qkv[(tokQ * 3u + 2u) * pc.C + head * 32u + d]);
+    }
+    barrier();
+
+    float qVec[32];
+    for (uint d = 0u; d < 32u; ++d)
+        qVec[d] = Fp8ToFloat(bufQKV.qkv[(tokQ * 3u + 0u) * pc.C + head * 32u + d]);
+
+    float exArr[64];
+    float sum = 0.0;
+    for (uint k = 0u; k < 64u; ++k) {
+        float dot = 0.0;
+        for (uint d = 0u; d < 32u; ++d)
+            dot += qVec[d] * sK[k][d];
+        float score = dot + bufBias.b[pc.biasOffset + head * 4096u + q * 64u + k];
+        float affine = clamp(score * 0.044921875 + 1.30078125, 1.03125, 1.5693359375);
+        uint ah = (floatBitsToUint(affine) >> 13) - 0x1c000u;
+        uint hb = ((ah << 5) + 0x8000u) & 0xffffu;
+        float ev = unpackHalf2x16(hb).x;
+        exArr[k] = ev;
+        sum += ev;
+    }
+    float inv = 1.0 / sum;
+    for (uint d = 0u; d < 32u; ++d) {
+        float acc = 0.0;
+        for (uint k = 0u; k < 64u; ++k) {
+            float pk = Fp8ToFloat(uint8_t(FloatToFp8E4M3(exArr[k] * inv)));
+            acc += pk * sV[k][d];
+        }
+        bufAV.av[tokQ * pc.C + head * 32u + d] = uint8_t(FloatToFp8E4M3(acc));
+    }
+}

@@ -22,6 +22,37 @@ float3 Comprime(float3 x) { return x / (1.0 + max(Lum(x), 0.0)); }
 float3 Expande(float3 c) { return c / max(1.0 - Lum(c), 1e-3); }
 float3 Linear(float3 c) { return (c <= 0.04045) ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4); }
 float3 Srgb(float3 c) { c = saturate(c); return (c <= 0.0031308) ? c * 12.92 : 1.055 * pow(c, 1.0 / 2.4) - 0.055; }
+// HDR10 PQ ST.2084 (BT.2020) <-> scRGB linear (1 = 80 nits, BT.709) com preservacao de gamut
+float3 PqParaLinear(float3 c)
+{
+    const float m1 = 2610.0 / 16384.0, m2 = 2523.0 / 32.0, c1 = 3424.0 / 4096.0, c2 = 2413.0 / 128.0, c3 = 2392.0 / 128.0;
+    const float3 e = pow(saturate(c), 1.0 / m2);
+    const float3 b = pow(max(e - c1, 0.0) / (c2 - c3 * e), 1.0 / m1) * (10000.0 / 80.0);
+    float3 n = float3(dot(b, float3(1.660491, -0.587641, -0.072850)),
+                      dot(b, float3(-0.124550, 1.132900, -0.008349)),
+                      dot(b, float3(-0.018151, -0.100579, 1.118730)));
+    const float Y = max(Lum(n), 0.0);
+    const float mn = min(n.r, min(n.g, n.b));
+    if (mn < 0.0 && Y > 1e-6)
+    {
+        const float t = saturate(max(max(-n.r / max(Y - n.r, 1e-6), -n.g / max(Y - n.g, 1e-6)),
+                                     -n.b / max(Y - n.b, 1e-6)));
+        n = lerp(n, Y.xxx, t);
+    }
+    return max(n, 0.0);
+}
+float3 LinearParaPq(float3 l)
+{
+    l = max(l, 0.0) * (80.0 / 10000.0);
+    const float3 b = max(float3(dot(l, float3(0.627404, 0.329283, 0.043313)),
+                                dot(l, float3(0.069097, 0.919540, 0.011362)),
+                                dot(l, float3(0.016391, 0.088013, 0.895595))), 0.0);
+    const float m1 = 2610.0 / 16384.0, m2 = 2523.0 / 32.0, c1 = 3424.0 / 4096.0, c2 = 2413.0 / 128.0, c3 = 2392.0 / 128.0;
+    const float3 ym = pow(saturate(b), m1);
+    return saturate(pow((c1 + c2 * ym) / (1.0 + c3 * ym), m2));
+}
+float3 EntraCor(float3 c, uint modo) { return modo == 1 ? Linear(c) : modo == 2 ? PqParaLinear(c) : c; }
+float3 SaiCor(float3 c, uint modo) { return modo == 1 ? Srgb(c) : modo == 2 ? LinearParaPq(c) : c; }
 cbuffer K : register(b0)
 {
     uint corW, corH, movW, movH;
@@ -249,7 +280,7 @@ float4 LeEd(int3 t)
 {
     if (p.x >= corW || p.y >= corH) return;
     const float4 c4 = corJogo[p];
-    float3 c = srgb ? Linear(c4.rgb) : c4.rgb;
+    float3 c = EntraCor(c4.rgb, srgb);
     c = all(isfinite(c)) ? c : 0;
     const float e = Exposicao();
     const float3 ce = max(c * e, 0);
@@ -265,7 +296,7 @@ float4 LeEd(int3 t)
         if (peso > 0.0)
             og = lerp(og, Editado(guardadaLe2.Load(int3(p, 0)).rgb, edicao2.Load(int3(p, 0)).rgb, luz2Cod & 3), peso);
         og /= e;
-        corJogo[p] = float4(srgb ? Srgb(og) : og, c4.a);
+        corJogo[p] = float4(SaiCor(og, srgb), c4.a);
         return;
     }
     if (!aplica) return;
@@ -313,7 +344,7 @@ float4 LeEd(int3 t)
         soma = 0;
         float achou = 0.0;
         const float2 tamC = float2(corW, corH);
-        [loop] for (float r = 4.0; r <= 512.0 && achou < 2.0; r *= 2.0)
+        [loop] for (float r = 4.0; r <= 64.0 && achou < 2.0; r *= 2.0)
         {
             float s1 = 0;
             [unroll] for (int k = 0; k < 16; ++k)
@@ -342,7 +373,7 @@ float4 LeEd(int3 t)
     }
     ed = soma > 1e-4 ? ed / soma : 0;
     const float3 o = Editado(ce, ed, luz) / e;
-    corJogo[p] = float4(srgb ? Srgb(o) : o, c4.a);
+    corJogo[p] = float4(SaiCor(o, srgb), c4.a);
 }
 )"
 R"(
@@ -382,7 +413,7 @@ RWTexture2D<float> dnConfEsc : register(u13);
 {
     if (p.x >= corW || p.y >= corH) return;
     const float4 c4 = corJogo[p];
-    float3 c = srgb ? Linear(c4.rgb) : c4.rgb;
+    float3 c = EntraCor(c4.rgb, srgb);
     c = all(isfinite(c)) ? c : 0;
     dnEnt[p] = float4(c * Exposicao(), c4.a);
 }
@@ -394,7 +425,7 @@ RWTexture2D<float> dnConfEsc : register(u13);
     const float3 d = (dnFinal.Load(int3(p, 0)).rgb - dnInicio.Load(int3(p, 0)).rgb) / Exposicao();
     if (all(d == 0.0)) return;
     const float4 c4 = corJogo[p];
-    corJogo[p] = float4(srgb ? Srgb(max(Linear(c4.rgb) + d, 0.0)) : c4.rgb + d, c4.a);
+    corJogo[p] = float4(srgb ? SaiCor(max(EntraCor(c4.rgb, srgb) + d, 0.0), srgb) : c4.rgb + d, c4.a);
 }
 )";
 
@@ -665,6 +696,16 @@ void ClienteBuffer::Encerra()
             CloseHandle(*h);
         *h = nullptr;
     }
+    for (size_t i = 0; i < numHandles; ++i)
+    {
+        if (handles[i])
+            CloseHandle(handles[i]);
+        handles[i] = nullptr;
+    }
+    numHandles = 0;
+    for (size_t i = 0; i < numLixeira; ++i)
+        lixeira[i].Limpa();
+    numLixeira = 0;
 }
 
 bool ClienteBuffer::OverlayVivo() const
@@ -676,32 +717,44 @@ bool ClienteBuffer::OverlayVivo() const
 // APIs will return failure"): o jogo usa tudo o que o orcamento deixa, entao nele toda textura nova caia aqui e a captura nunca
 // ligava. Sem a residencia na criacao (D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT) ela vem do MakeResident, cuja politica padrao passa
 // "regardless of the application's current memory budget" (D3D12_RESIDENCY_FLAGS): o Windows tira do jogo o que ele usa menos
-HRESULT ClienteBuffer::CriaResidente(const D3D12_RESOURCE_DESC& rd, D3D12_HEAP_FLAGS fl, D3D12_RESOURCE_STATES estado, Com<ID3D12Resource>& t)
+HRESULT ClienteBuffer::CriaResidente(const D3D12_RESOURCE_DESC& rd, D3D12_HEAP_FLAGS fl, D3D12_RESOURCE_STATES estado, Com<ID3D12Resource>& t, bool quente)
 {
     D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
     t.Reset();
-    HRESULT hr = TesteSemVram() ? E_OUTOFMEMORY : dev->CreateCommittedResource(&hp, fl, &rd, estado, nullptr, IID_PPV_ARGS(&t));
+    const UINT64 bytes = BytesTex(dev, rd);
+    const bool prefereRam = QuerRam() || (!quente && bytes >= (UINT64(16) << 20) && PressaoVram(dev, bytes));
+    HRESULT hr = E_FAIL;
+    if (prefereRam)
+    {
+        D3D12_HEAP_PROPERTIES ram = HeapDaRam();
+        hr = dev->CreateCommittedResource(&ram, fl, &rd, estado, nullptr, IID_PPV_ARGS(&t));
+        if (SUCCEEDED(hr))
+            ++naRam;
+        else
+            t.Reset();
+    }
+    if (FAILED(hr))
+        hr = TesteSemVram() ? E_OUTOFMEMORY : dev->CreateCommittedResource(&hp, fl, &rd, estado, nullptr, IID_PPV_ARGS(&t));
     if (hr == E_OUTOFMEMORY)
     {
-        hr = TesteSemVram() >= 2 ? E_OUTOFMEMORY
-                                 : dev->CreateCommittedResource(&hp, fl | D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT, &rd, estado, nullptr, IID_PPV_ARGS(&t));
+        // Sob estouro de VRAM: prefere cache em RAM (L0) antes de forcar MakeResident e expulsar texturas do jogo
+        t.Reset();
+        D3D12_HEAP_PROPERTIES ram = HeapDaRam();
+        hr = dev->CreateCommittedResource(&ram, fl, &rd, estado, nullptr, IID_PPV_ARGS(&t));
         if (SUCCEEDED(hr))
-        {
-            ID3D12Pageable* p = t.Get();
-            hr = dev->MakeResident(1, &p); // volta antes de qualquer lista usar o recurso, como a doc pede
-        }
-        if (SUCCEEDED(hr))
-            ++foraDoOrcamento;
+            ++naRam;
         else
         {
-            // nem acima do orcamento a VRAM aceitou: na RAM compartilhada (mais lenta), em vez de a captura nao ligar
             t.Reset();
-            D3D12_HEAP_PROPERTIES ram = HeapDaRam();
-            const HRESULT hrRam = dev->CreateCommittedResource(&ram, fl, &rd, estado, nullptr, IID_PPV_ARGS(&t));
-            if (SUCCEEDED(hrRam))
-                hr = hrRam, ++naRam;
-            else
-                t.Reset();
+            hr = TesteSemVram() >= 2 ? E_OUTOFMEMORY
+                                     : dev->CreateCommittedResource(&hp, fl | D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT, &rd, estado, nullptr, IID_PPV_ARGS(&t));
+            if (SUCCEEDED(hr))
+            {
+                ID3D12Pageable* p = t.Get();
+                hr = dev->MakeResident(1, &p); // ultimo recurso: pode despejar do jogo
+            }
+            if (SUCCEEDED(hr))
+                ++foraDoOrcamento;
         }
     }
     // com nome: numa falha de pagina da GPU o DRED do jogo diz se a memoria e nossa ("Unnamed" nao dizia)
@@ -732,12 +785,7 @@ bool ClienteBuffer::CriaTex(Com<ID3D12Resource>& t, UINT w, UINT h, DXGI_FORMAT 
     rd.Format = f;
     rd.SampleDesc.Count = 1;
     rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
-    // DLSS5_TEX_RAM=1: na RAM (Vram.h); o driver recusando, na VRAM
-    D3D12_HEAP_PROPERTIES ram = HeapDaRam();
-    t.Reset();
-    HRESULT hr = QuerRam() ? dev->CreateCommittedResource(&ram, D3D12_HEAP_FLAG_SHARED, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&t)) : E_FAIL;
-    if (FAILED(hr))
-        hr = CriaResidente(rd, D3D12_HEAP_FLAG_SHARED, D3D12_RESOURCE_STATE_COMMON, t);
+    HRESULT hr = CriaResidente(rd, D3D12_HEAP_FLAG_SHARED, D3D12_RESOURCE_STATE_COMMON, t);
     if (FAILED(hr))
     {
         NotaFalha("textura", qual, hr);
@@ -752,7 +800,10 @@ bool ClienteBuffer::CriaTex(Com<ID3D12Resource>& t, UINT w, UINT h, DXGI_FORMAT 
         NotaFalha("nome da textura", qual, hr);
         return false;
     }
-    handles.push_back(h_); // o nome vale enquanto houver um handle aberto
+    if (numHandles < kMaxHandles)
+        handles[numHandles++] = h_;
+    else
+        CloseHandle(h_);
     return true;
 }
 
@@ -774,7 +825,10 @@ bool ClienteBuffer::CriaCerca(Com<ID3D12Fence>& f, const wchar_t* qual)
         NotaFalha("nome da cerca", qual, hr);
         return false;
     }
-    handles.push_back(h_);
+    if (numHandles < kMaxHandles)
+        handles[numHandles++] = h_;
+    else
+        CloseHandle(h_);
     return true;
 }
 
@@ -868,7 +922,7 @@ bool ClienteBuffer::Garante(const EntradasJogo& e)
             rd.Format = DXGI_FORMAT_R32G32_FLOAT; // FP16 tinha passo de 0,25 px perto de 300 px: desalinhava o detalhe
             rd.SampleDesc.Count = 1;
             rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-            const HRESULT hr = CriaResidente(rd, D3D12_HEAP_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, acc[j][i]);
+            const HRESULT hr = CriaResidente(rd, D3D12_HEAP_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, acc[j][i], true);
             ok = SUCCEEDED(hr);
             if (!ok)
                 NotaFalha("textura local", L"acumulador", hr);
@@ -884,7 +938,7 @@ bool ClienteBuffer::Garante(const EntradasJogo& e)
         rd.Format = DXGI_FORMAT_R32_UINT;
         rd.SampleDesc.Count = 1;
         rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-        HRESULT hr = CriaResidente(rd, D3D12_HEAP_FLAG_NONE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, recon);
+        HRESULT hr = CriaResidente(rd, D3D12_HEAP_FLAG_NONE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, recon, true);
         ok = SUCCEEDED(hr);
         if (!ok)
             NotaFalha("textura local", L"profundidade", hr);
@@ -910,7 +964,7 @@ bool ClienteBuffer::Garante(const EntradasJogo& e)
         rd.Format = Leitura(dc.Format);
         rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         rd.MipLevels = 1;
-        const HRESULT hr = CriaResidente(rd, D3D12_HEAP_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON, temp);
+        const HRESULT hr = CriaResidente(rd, D3D12_HEAP_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON, temp, true);
         ok = SUCCEEDED(hr);
         if (!ok)
             NotaFalha("textura local", L"copia da cor", hr);
@@ -948,14 +1002,18 @@ void ClienteBuffer::SoltaGeracao()
 {
     cab->geracao = 0; // o overlay solta a geracao velha
     LargaDn();        // recriadas no tamanho novo, se seguir ligado
-    for (HANDLE h_ : handles)
-        CloseHandle(h_);
-    handles.clear();
+    for (size_t i = 0; i < numHandles; ++i)
+    {
+        if (handles[i])
+            CloseHandle(handles[i]);
+        handles[i] = nullptr;
+    }
+    numHandles = 0;
     Velho v;
     v.valor = valorLocal; // o ultimo quadro gravado com esta geracao
     auto guarda = [&](auto& r) {
         if (r)
-            v.itens.emplace_back(r.Get());
+            v.Adiciona(r.Get());
         r.Reset();
     };
     for (uint32_t i = 0; i < kSlotsEntrada; ++i)
@@ -972,7 +1030,15 @@ void ClienteBuffer::SoltaGeracao()
     guarda(cercaJogo);
     guarda(cercaOverlay);
     pendente = 0; // a cerca do jogo saiu: nao ha o que sinalizar
-    lixeira.push_back(std::move(v));
+    if (numLixeira < kMaxLixeira)
+        lixeira[numLixeira++] = std::move(v);
+    else
+    {
+        lixeira[0].Limpa();
+        for (size_t i = 1; i < kMaxLixeira; ++i)
+            lixeira[i - 1] = std::move(lixeira[i]);
+        lixeira[kMaxLixeira - 1] = std::move(v);
+    }
     corW = 0;
 }
 
@@ -990,14 +1056,22 @@ void ClienteBuffer::LargaDn()
     v.valor = valorLocal; // as listas ja gravadas podem estar usando: saem quando a GPU passar delas
     auto larga = [&](TexDn& t) {
         if (t.r)
-            v.itens.emplace_back(t.r.Get());
+            v.Adiciona(t.r.Get());
         t.r.Reset();
         t.estado = D3D12_RESOURCE_STATE_COMMON;
     };
     larga(dnEnt), larga(dnMov), larga(dnConf), larga(dnNormais);
     for (auto* par : {dnTmp, dnHist, dnHistN, dnDist})
         larga(par[0]), larga(par[1]);
-    lixeira.push_back(std::move(v));
+    if (numLixeira < kMaxLixeira)
+        lixeira[numLixeira++] = std::move(v);
+    else
+    {
+        lixeira[0].Limpa();
+        for (size_t i = 1; i < kMaxLixeira; ++i)
+            lixeira[i - 1] = std::move(lixeira[i]);
+        lixeira[kMaxLixeira - 1] = std::move(v);
+    }
     dnHistValida = false;
 }
 
@@ -1050,8 +1124,16 @@ bool ClienteBuffer::GaranteDn(const PedidoDn& p)
             {
                 Velho v;
                 v.valor = valorLocal;
-                v.itens.emplace_back(t.r.Get());
-                lixeira.push_back(std::move(v));
+                v.Adiciona(t.r.Get());
+                if (numLixeira < kMaxLixeira)
+                    lixeira[numLixeira++] = std::move(v);
+                else
+                {
+                    lixeira[0].Limpa();
+                    for (size_t i = 1; i < kMaxLixeira; ++i)
+                        lixeira[i - 1] = std::move(lixeira[i]);
+                    lixeira[kMaxLixeira - 1] = std::move(v);
+                }
                 t.r.Reset();
             }
             return true;
@@ -1296,7 +1378,7 @@ void ClienteBuffer::EsperaEdicao(std::mutex& mx)
     LARGE_INTEGER f, t0, t1;
     QueryPerformanceFrequency(&f);
     QueryPerformanceCounter(&t0);
-    // com prazo fixo de 100 ms, a rede em 2160 (119 ms) estourava sempre: o jogo desistia de esperar e mostrava edicao de 16 quadros atras
+    // com prazo minimo kPrazoEspera (100 ms), o overlay pede mais quando a rede leva mais (cab->prazoEspera)
     const ULONGLONG fim = GetTickCount64() + std::max<DWORD>(kPrazoEspera, cab->prazoEspera);
     bool ok = false;
     int falha = 0; // 1 prazo, 2 batimento, 3 cerca
@@ -1354,11 +1436,24 @@ uint64_t ClienteBuffer::Quadro(ID3D12GraphicsCommandList* c, const EntradasJogo&
 {
     if (!cab || !e.cor || !e.mov || !e.prof)
         return 0;
-    if (!lixeira.empty())
+    if (numLixeira > 0)
     {
         const uint64_t feito = cercaLocal->GetCompletedValue();
-        lixeira.erase(std::remove_if(lixeira.begin(), lixeira.end(), [&](const Velho& v) { return v.valor <= feito; }),
-                      lixeira.end());
+        size_t j = 0;
+        for (size_t i = 0; i < numLixeira; ++i)
+        {
+            if (lixeira[i].valor <= feito)
+            {
+                lixeira[i].Limpa();
+            }
+            else
+            {
+                if (i != j)
+                    lixeira[j] = std::move(lixeira[i]);
+                ++j;
+            }
+        }
+        numLixeira = j;
     }
     cab->batimentoJogo = GetTickCount64();
     GravaDespejo();
@@ -1595,7 +1690,8 @@ uint64_t ClienteBuffer::Quadro(ID3D12GraphicsCommandList* c, const EntradasJogo&
         UINT luz2Cod;
     } k_{UINT(corW), corH, movW, movH, profW, profH, exporta ? 1u : 0u, k >= 0 ? 1u : 0u,
          e.movEscalaX * float(corW) / float(mw), e.movEscalaY * float(corH) / float(mh), e.preExposicao,
-         e.escalaExposicao, e.exposicao ? 1u : 0u, Srgb(fmtCor) ? 1u : 0u,
+         e.escalaExposicao, e.exposicao ? 1u : 0u,
+         Srgb(fmtCor) ? 1u : (fmtCor == DXGI_FORMAT_R10G10B10A2_UNORM && e.hdr ? 2u : 0u),
          (e.profInvertidaConhecida ? e.profInvertida : cab->profInvertidaUsada != 0) ? 1u : 0u, infinita ? 1u : 0u, perto,
          longe, ativos, zera, jExp >= 0 ? UINT(jExp) : 3u, TanMeioFov(e.fovY), float(corW) / float(corH),
          kLe >= 0 ? cab->edicao[kLe].luz : 0u, movValW, movValH, profValW, profValH, iA >= 0 ? 1u : 0u,

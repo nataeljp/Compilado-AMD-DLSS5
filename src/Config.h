@@ -70,7 +70,8 @@ struct Config
     int limiteFpsJogo = 0;  // teto de FPS do jogo na captura de buffer e da API (o que sobra de GPU fica para a rede); 0 = sem teto
     int fonte = 0;          // Modo de Rede: 0 captura de video (WGC), 1 captura de buffer (cor sem HUD, profundidade e
                             // movimento do upscaler do proprio jogo, pela DLSS5Buffer.dll colocada no jogo aberto)
-    bool movimento = true;  // movimento simulado por fluxo optico (as guias do historico da propria rede)
+    int capturaCor = 0;     // Captura de video: 0 auto (segue monitor), 1 SDR compacto (BGRA8 32-bit), 2 HDR (FP16)
+    bool movimento = false; // movimento optico removido (mantido false por compatibilidade de config)
     int profundidade = 0;   // blocos da rede grande: 0 = 71, 1 = 68, 2 = 63, 3 = 55, 4 = 47 (residuais pulados); mais rapido
     bool profundidadeAuto = false; // a profundidade segue a velocidade (medido: corta no maximo ~4,7 ms e estraga a imagem)
     int profundidadeMax = 3;      // no automatico, o nivel mais raso permitido

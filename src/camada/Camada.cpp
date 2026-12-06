@@ -16,16 +16,10 @@
 #include "../buffer/LimiteFps.h"
 #include "../buffer/ProtocoloApi.h"
 #include <atomic>
-#include <condition_variable>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
 #include <cwctype>
-#include <deque>
-#include <mutex>
-#include <string>
-#include <unordered_map>
-#include <vector>
 #undef CreateSemaphore
 
 #pragma comment(lib, "psapi.lib")
@@ -67,15 +61,40 @@ struct Quadro
     std::atomic<bool> ocupado{false};
 };
 
+static constexpr size_t kMaxImgsTroca = 8;
 struct Troca
 {
-    std::vector<VkImage> imgs;
-    std::vector<Quadro*> q;
+    VkImage imgs[kMaxImgsTroca] = {};
+    Quadro quadros[kMaxImgsTroca] = {};
+    uint32_t nImgs = 0;
     VkExtent2D ext{};
     VkFormat fmt = VK_FORMAT_UNDEFINED;
     VkColorSpaceKHR espaco = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
     HWND raiz = nullptr;
     bool copiavel = false;
+};
+
+static constexpr size_t kMaxFams = 16;
+static constexpr size_t kMaxFilas = 16;
+static constexpr size_t kMaxTrocas = 8;
+static constexpr size_t kMaxPools = 8;
+
+struct FilaItem
+{
+    VkQueue q = VK_NULL_HANDLE;
+    uint32_t fam = 0;
+};
+
+struct TrocaItem
+{
+    VkSwapchainKHR sc = VK_NULL_HANDLE;
+    Troca* t = nullptr;
+};
+
+struct PoolItem
+{
+    uint32_t fam = 0;
+    VkCommandPool pool = VK_NULL_HANDLE;
 };
 
 struct Dev
@@ -86,13 +105,74 @@ struct Dev
     PFN_vkGetDeviceProcAddr gdpa = nullptr;
     PFN_vkSetDeviceLoaderData setData = nullptr;
     bool extOk = false;
-    std::vector<VkQueueFamilyProperties> fams;
-    std::unordered_map<VkQueue, uint32_t> filas;
-    std::unordered_map<VkSwapchainKHR, Troca*> trocas;
-    std::unordered_map<uint32_t, VkCommandPool> pools;
+
+    VkQueueFamilyProperties fams[kMaxFams] = {};
+    uint32_t nFams = 0;
+
+    FilaItem filas[kMaxFilas] = {};
+    uint32_t nFilas = 0;
+
+    TrocaItem trocas[kMaxTrocas] = {};
+    uint32_t nTrocas = 0;
+
+    PoolItem pools[kMaxPools] = {};
+    uint32_t nPools = 0;
+
 #define X(n) PFN_vk##n n = nullptr;
     FUNCOES_DISP(X)
 #undef X
+
+    uint32_t AchaFila(VkQueue q) const
+    {
+        for (uint32_t i = 0; i < nFilas; ++i)
+            if (filas[i].q == q)
+                return filas[i].fam;
+        return 0xFFFFFFFFu;
+    }
+    void PoeFila(VkQueue q, uint32_t fam)
+    {
+        for (uint32_t i = 0; i < nFilas; ++i)
+            if (filas[i].q == q) { filas[i].fam = fam; return; }
+        if (nFilas < kMaxFilas)
+            filas[nFilas++] = {q, fam};
+    }
+    Troca* AchaTroca(VkSwapchainKHR sc) const
+    {
+        for (uint32_t i = 0; i < nTrocas; ++i)
+            if (trocas[i].sc == sc)
+                return trocas[i].t;
+        return nullptr;
+    }
+    void PoeTroca(VkSwapchainKHR sc, Troca* t)
+    {
+        for (uint32_t i = 0; i < nTrocas; ++i)
+            if (trocas[i].sc == sc) { trocas[i].t = t; return; }
+        if (nTrocas < kMaxTrocas)
+            trocas[nTrocas++] = {sc, t};
+    }
+    void RemoveTroca(VkSwapchainKHR sc)
+    {
+        for (uint32_t i = 0; i < nTrocas; ++i)
+            if (trocas[i].sc == sc)
+            {
+                trocas[i] = trocas[--nTrocas];
+                return;
+            }
+    }
+    VkCommandPool AchaPool(uint32_t fam) const
+    {
+        for (uint32_t i = 0; i < nPools; ++i)
+            if (pools[i].fam == fam)
+                return pools[i].pool;
+        return VK_NULL_HANDLE;
+    }
+    void PoePool(uint32_t fam, VkCommandPool p)
+    {
+        for (uint32_t i = 0; i < nPools; ++i)
+            if (pools[i].fam == fam) { pools[i].pool = p; return; }
+        if (nPools < kMaxPools)
+            pools[nPools++] = {fam, p};
+    }
 };
 
 struct Pend
@@ -103,14 +183,27 @@ struct Pend
     uint64_t n = 0;
 };
 
+static constexpr size_t kMaxInsts = 4;
+static constexpr size_t kMaxDevs = 4;
+static constexpr size_t kMaxSuperficies = 8;
+static constexpr size_t kMaxPend = 32;
+
+struct InstItem { void* chave = nullptr; Inst* inst = nullptr; };
+struct DevItem { void* chave = nullptr; Dev* dev = nullptr; };
+struct SupItem { VkSurfaceKHR sup = VK_NULL_HANDLE; HWND hwnd = nullptr; };
+
 // nunca destruido: na saida do processo o destrutor soltaria objetos D3D12 num driver que ja saiu
 struct Estado
 {
-    std::mutex mx; // os mapas
-    std::unordered_map<void*, Inst*> insts;
-    std::unordered_map<void*, Dev*> devs;
-    std::unordered_map<VkSurfaceKHR, HWND> superficies;
-    std::mutex mxCap; // a captura: texturas, quadros e o que o overlay le
+    SRWLOCK mx = SRWLOCK_INIT;
+    InstItem insts[kMaxInsts] = {};
+    uint32_t nInsts = 0;
+    DevItem devs[kMaxDevs] = {};
+    uint32_t nDevs = 0;
+    SupItem superficies[kMaxSuperficies] = {};
+    uint32_t nSuperficies = 0;
+
+    SRWLOCK mxCap = SRWLOCK_INIT;
     CabApi* cab = nullptr;
     ULONGLONG vivoEm = 0, tentaEm = 0, alvoVistoEm = 0;
     uint32_t geracao = 0;
@@ -124,9 +217,13 @@ struct Estado
     VkDeviceMemory mem[kSlots] = {};
     uint32_t w = 0, h = 0;
     VkFormat vk = VK_FORMAT_UNDEFINED;
-    std::mutex mxF;
-    std::condition_variable cvF;
-    std::deque<Pend> pend;
+
+    SRWLOCK mxF = SRWLOCK_INIT;
+    CONDITION_VARIABLE cvF = CONDITION_VARIABLE_INIT;
+    Pend pend[kMaxPend] = {};
+    uint32_t pendHead = 0;
+    uint32_t pendTail = 0;
+    uint32_t pendCount = 0;
     bool ajudante = false;
     char erroDito[160] = {};
 };
@@ -143,9 +240,11 @@ void Log(const char* f, ...)
         GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(&Log), &m);
         wchar_t c[MAX_PATH];
         GetModuleFileNameW(m, c, MAX_PATH);
-        std::wstring p = c;
-        p.resize(p.find_last_of(L"\\/") + 1);
-        a = _wfsopen((p + L"DLSS5Camada.log").c_str(), L"a", 0x40 /* _SH_DENYNO */);
+        wchar_t* barra = wcsrchr(c, L'\\');
+        if (!barra) barra = wcsrchr(c, L'/');
+        if (barra) *(barra + 1) = L'\0';
+        wcscat_s(c, L"DLSS5Camada.log");
+        a = _wfsopen(c, L"a", 0x40 /* _SH_DENYNO */);
         if (!a)
             return;
     }
@@ -171,15 +270,28 @@ void Erro(const char* oque, long codigo)
     }
 }
 
-bool Contem(const std::wstring& nome, const wchar_t* parte) { return nome.find(parte) != std::wstring::npos; }
-std::wstring Minusculo(std::wstring s)
+static bool ContemTexto(const wchar_t* texto, const wchar_t* parte)
 {
-    for (auto& c : s)
-        c = wchar_t(towlower(c));
-    return s;
+    return wcsstr(texto, parte) != nullptr;
+}
+
+static void ParaMinusculo(wchar_t* s)
+{
+    for (; *s; ++s)
+        *s = towlower(*s);
 }
 
 // a mesma regra da injecao (Injecao.cpp): colocar codigo num jogo com anti-cheat pode dar banimento
+static const wchar_t* const kAntiCheatModulos[] = {
+    L"easyanticheat", L"beclient", L"battleye", L"eaanticheat", L"eaac", L"javelin", L"gameguard", L"xigncode",
+    L"faceit", L"anticheat", L"vgk", L"nprotect"
+};
+
+static const wchar_t* const kAntiCheatProcessos[] = {
+    L"easyanticheat", L"beservice", L"bedaisy", L"eaanticheat", L"vgc.exe", L"faceit", L"gamemon", L"xxd-0.xem",
+    L"ricochet", L"mhyprot"
+};
+
 bool AntiCheatAtivo()
 {
     HMODULE m[1024];
@@ -190,10 +302,9 @@ bool AntiCheatAtivo()
             wchar_t b[MAX_PATH];
             if (!GetModuleBaseNameW(GetCurrentProcess(), m[i], b, MAX_PATH))
                 continue;
-            const std::wstring nome = Minusculo(b);
-            for (const wchar_t* a : {L"easyanticheat", L"beclient", L"battleye", L"eaanticheat", L"eaac", L"javelin", L"gameguard", L"xigncode",
-                                     L"faceit", L"anticheat", L"vgk", L"nprotect"})
-                if (Contem(nome, a))
+            ParaMinusculo(b);
+            for (const wchar_t* a : kAntiCheatModulos)
+                if (ContemTexto(b, a))
                     return true;
         }
     bool achou = false;
@@ -203,10 +314,11 @@ bool AntiCheatAtivo()
     PROCESSENTRY32W e{sizeof e};
     for (BOOL ok = Process32FirstW(s, &e); ok && !achou; ok = Process32NextW(s, &e))
     {
-        const std::wstring nome = Minusculo(e.szExeFile);
-        for (const wchar_t* a : {L"easyanticheat", L"beservice", L"bedaisy", L"eaanticheat", L"vgc.exe", L"faceit", L"gamemon", L"xxd-0.xem",
-                                 L"ricochet", L"mhyprot"})
-            if (Contem(nome, a))
+        wchar_t b[MAX_PATH];
+        wcsncpy_s(b, e.szExeFile, _TRUNCATE);
+        ParaMinusculo(b);
+        for (const wchar_t* a : kAntiCheatProcessos)
+            if (ContemTexto(b, a))
                 achou = true;
     }
     CloseHandle(s);
@@ -223,17 +335,31 @@ bool OverlayAberto()
 
 Inst* AchaInst(void* chave)
 {
-    std::lock_guard<std::mutex> lk(g.mx);
-    const auto it = g.insts.find(chave);
-    if (it != g.insts.end())
-        return it->second;
-    return g.insts.size() == 1 ? g.insts.begin()->second : nullptr;
+    AcquireSRWLockShared(&g.mx);
+    for (uint32_t i = 0; i < g.nInsts; ++i)
+        if (g.insts[i].chave == chave)
+        {
+            Inst* p = g.insts[i].inst;
+            ReleaseSRWLockShared(&g.mx);
+            return p;
+        }
+    Inst* fallback = (g.nInsts == 1) ? g.insts[0].inst : nullptr;
+    ReleaseSRWLockShared(&g.mx);
+    return fallback;
 }
+
 Dev* AchaDev(void* chave)
 {
-    std::lock_guard<std::mutex> lk(g.mx);
-    const auto it = g.devs.find(chave);
-    return it != g.devs.end() ? it->second : nullptr;
+    AcquireSRWLockShared(&g.mx);
+    for (uint32_t i = 0; i < g.nDevs; ++i)
+        if (g.devs[i].chave == chave)
+        {
+            Dev* p = g.devs[i].dev;
+            ReleaseSRWLockShared(&g.mx);
+            return p;
+        }
+    ReleaseSRWLockShared(&g.mx);
+    return nullptr;
 }
 
 // a memoria compartilhada sai no primeiro swapchain, nao na instancia: jogo DirectX que so sonda o Vulkan segue pela injecao
@@ -265,12 +391,16 @@ DWORD WINAPI Ajudante(void*)
     for (;;)
     {
         Pend p;
+        AcquireSRWLockExclusive(&g.mxF);
+        while (g.pendCount == 0)
         {
-            std::unique_lock<std::mutex> lk(g.mxF);
-            g.cvF.wait(lk, [] { return !g.pend.empty(); });
-            p = std::move(g.pend.front());
-            g.pend.pop_front();
+            SleepConditionVariableSRW(&g.cvF, &g.mxF, INFINITE, 0);
         }
+        p = g.pend[g.pendHead];
+        g.pendHead = (g.pendHead + 1) % kMaxPend;
+        g.pendCount--;
+        ReleaseSRWLockExclusive(&g.mxF);
+
         VkResult r;
         do
             r = p.d->WaitForFences(p.d->dev, 1, &p.q->f, VK_TRUE, 200000000ULL);
@@ -285,8 +415,8 @@ DWORD WINAPI Ajudante(void*)
 // 2 s e destruir era uso depois de liberar: a ajudante ainda esperava nessa cerca e escrevia no quadro
 void EsperaQuadros(Troca& t)
 {
-    for (Quadro* q : t.q)
-        while (q->ocupado)
+    for (uint32_t i = 0; i < t.nImgs; ++i)
+        while (t.quadros[i].ocupado)
             Sleep(1);
 }
 
@@ -296,8 +426,9 @@ void Solta()
         return;
     Dev& d = *g.dono;
     g.cab->geracao = 0;
-    for (auto& par : d.trocas)
-        EsperaQuadros(*par.second);
+    for (uint32_t k = 0; k < d.nTrocas; ++k)
+        if (d.trocas[k].t)
+            EsperaQuadros(*d.trocas[k].t);
     for (uint32_t s = 0; s < kSlots; ++s)
     {
         if (g.img[s])
@@ -519,7 +650,7 @@ bool GaranteQuadro(Dev& d, Quadro& q, uint32_t fam)
     }
     if (q.cb && q.fam == fam)
         return true;
-    auto& pool = d.pools[fam];
+    VkCommandPool pool = d.AchaPool(fam);
     if (!pool)
     {
         VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
@@ -527,9 +658,14 @@ bool GaranteQuadro(Dev& d, Quadro& q, uint32_t fam)
         pi.queueFamilyIndex = fam;
         if (d.CreateCommandPool(d.dev, &pi, nullptr, &pool) != VK_SUCCESS)
             return false;
+        d.PoePool(fam, pool);
     }
     if (q.cb)
-        d.FreeCommandBuffers(d.dev, d.pools[q.fam], 1, &q.cb);
+    {
+        VkCommandPool poolVelho = d.AchaPool(q.fam);
+        if (poolVelho)
+            d.FreeCommandBuffers(d.dev, poolVelho, 1, &q.cb);
+    }
     q.cb = VK_NULL_HANDLE;
     VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     ai.commandPool = pool;
@@ -550,8 +686,14 @@ bool GaranteQuadro(Dev& d, Quadro& q, uint32_t fam)
 // para o present esperar; VK_NULL_HANDLE = este quadro nao vai, e o present segue como o jogo mandou
 VkSemaphore Copia(Dev& d, VkQueue fila, const VkPresentInfoKHR& pi)
 {
-    std::unique_lock<std::mutex> lk(g.mxCap, std::try_to_lock);
-    if (!lk.owns_lock() || !g.cab)
+    if (!TryAcquireSRWLockExclusive(&g.mxCap))
+        return VK_NULL_HANDLE;
+    struct AutoRelease {
+        SRWLOCK* lock;
+        ~AutoRelease() { ReleaseSRWLockExclusive(lock); }
+    } autoRel{&g.mxCap};
+
+    if (!g.cab)
         return VK_NULL_HANDLE;
     const ULONGLONG agora = GetTickCount64();
     g.cab->batimentoJogo = agora;
@@ -567,8 +709,8 @@ VkSemaphore Copia(Dev& d, VkQueue fila, const VkPresentInfoKHR& pi)
     g.vivoEm = agora;
     if (agora < g.tentaEm)
         return VK_NULL_HANDLE;
-    const auto fam = d.filas.find(fila);
-    if (fam == d.filas.end())
+    const uint32_t fam = d.AchaFila(fila);
+    if (fam == 0xFFFFFFFFu)
         return VK_NULL_HANDLE;
     // a janela alvo primeiro; outro swapchain (janela escolhida errada) so se ela parou
     const HWND alvo = reinterpret_cast<HWND>(uintptr_t(g.cab->janela));
@@ -576,37 +718,37 @@ VkSemaphore Copia(Dev& d, VkQueue fila, const VkPresentInfoKHR& pi)
     uint32_t idx = 0;
     for (uint32_t i = 0; i < pi.swapchainCount; ++i)
     {
-        const auto it = d.trocas.find(pi.pSwapchains[i]);
-        if (it == d.trocas.end() || !it->second->copiavel)
+        Troca* candidata = d.AchaTroca(pi.pSwapchains[i]);
+        if (!candidata || !candidata->copiavel)
             continue;
-        if (it->second->raiz && it->second->raiz == alvo)
+        if (candidata->raiz && candidata->raiz == alvo)
         {
-            t = it->second;
+            t = candidata;
             idx = pi.pImageIndices[i];
             g.alvoVistoEm = agora;
             break;
         }
-        if (!t && agora - g.alvoVistoEm >= 1000 && it->second->ext.width >= 320 && it->second->ext.height >= 200)
+        if (!t && agora - g.alvoVistoEm >= 1000 && candidata->ext.width >= 320 && candidata->ext.height >= 200)
         {
-            t = it->second;
+            t = candidata;
             idx = pi.pImageIndices[i];
         }
     }
-    if (!t || idx >= t->q.size())
+    if (!t || idx >= t->nImgs)
         return VK_NULL_HANDLE;
     g.cab->janelaSwap = uint64_t(reinterpret_cast<uintptr_t>(t->raiz));
     MapaFmt m{};
     if (!Formato(t->fmt, m))
         return Erro("formato do swapchain", t->fmt), VK_NULL_HANDLE;
-    if (m.blit && !(d.fams[fam->second].queueFlags & VK_QUEUE_GRAPHICS_BIT))
+    if (m.blit && !(fam < d.nFams && (d.fams[fam].queueFlags & VK_QUEUE_GRAPHICS_BIT)))
         return Erro("fila sem graficos para converter o formato", t->fmt), VK_NULL_HANDLE;
     if (!Prepara(d, *t, m))
         return VK_NULL_HANDLE;
     const uint32_t s = uint32_t((g.n + 1) % kSlots);
-    Quadro& q = *t->q[idx];
+    Quadro& q = t->quadros[idx];
     if (g.cab->consumido < g.cab->quadro[s] || q.ocupado)
         return VK_NULL_HANDLE; // o overlay ainda le o slot, ou a GPU ainda usa a lista: este quadro nao vai
-    if (!GaranteQuadro(d, q, fam->second))
+    if (!GaranteQuadro(d, q, fam))
         return Erro("objetos da copia", VK_ERROR_OUT_OF_HOST_MEMORY), VK_NULL_HANDLE;
 
     const VkImage origem = t->imgs[idx], destino = g.img[s];
@@ -628,7 +770,7 @@ VkSemaphore Copia(Dev& d, VkQueue fila, const VkPresentInfoKHR& pi)
     b[1].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     b[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     b[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
-    b[1].dstQueueFamilyIndex = fam->second;
+    b[1].dstQueueFamilyIndex = fam;
     b[1].image = destino;
     b[1].subresourceRange = cor;
     d.CmdPipelineBarrier(q.cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 2, b);
@@ -654,17 +796,19 @@ VkSemaphore Copia(Dev& d, VkQueue fila, const VkPresentInfoKHR& pi)
     b[1].dstAccessMask = 0;
     b[1].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     b[1].newLayout = VK_IMAGE_LAYOUT_GENERAL;
-    b[1].srcQueueFamilyIndex = fam->second;
+    b[1].srcQueueFamilyIndex = fam;
     b[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
     d.CmdPipelineBarrier(q.cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 2, b);
     if (d.EndCommandBuffer(q.cb) != VK_SUCCESS)
         return VK_NULL_HANDLE;
 
-    std::vector<VkPipelineStageFlags> estagios(pi.waitSemaphoreCount, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+    VkPipelineStageFlags estagiosPilha[16];
+    for (uint32_t i = 0; i < pi.waitSemaphoreCount && i < 16; ++i)
+        estagiosPilha[i] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.waitSemaphoreCount = pi.waitSemaphoreCount;
     si.pWaitSemaphores = pi.pWaitSemaphores;
-    si.pWaitDstStageMask = estagios.data();
+    si.pWaitDstStageMask = estagiosPilha;
     si.commandBufferCount = 1;
     si.pCommandBuffers = &q.cb;
     si.signalSemaphoreCount = 1;
@@ -678,36 +822,45 @@ VkSemaphore Copia(Dev& d, VkQueue fila, const VkPresentInfoKHR& pi)
     g.cab->quadro[s] = n;
     q.ocupado = true;
     {
-        std::lock_guard<std::mutex> lf(g.mxF);
-        Pend p;
-        p.d = &d;
-        p.q = &q;
-        p.cerca = g.cerca;
-        p.n = n;
-        g.pend.push_back(std::move(p));
+        AcquireSRWLockExclusive(&g.mxF);
+        if (g.pendCount < kMaxPend)
+        {
+            Pend& p = g.pend[g.pendTail];
+            p.d = &d;
+            p.q = &q;
+            p.cerca = g.cerca;
+            p.n = n;
+            g.pendTail = (g.pendTail + 1) % kMaxPend;
+            g.pendCount++;
+        }
         if (!g.ajudante)
         {
             g.ajudante = true;
             if (HANDLE h = CreateThread(nullptr, 0, Ajudante, nullptr, 0, nullptr))
                 CloseHandle(h);
         }
+        ReleaseSRWLockExclusive(&g.mxF);
     }
-    g.cvF.notify_one();
+    WakeConditionVariable(&g.cvF);
     return q.s;
 }
 
 void SoltaTroca(Dev& d, Troca* t)
 {
     EsperaQuadros(*t);
-    for (Quadro* q : t->q)
+    for (uint32_t i = 0; i < t->nImgs; ++i)
     {
-        if (q->cb)
-            d.FreeCommandBuffers(d.dev, d.pools[q->fam], 1, &q->cb);
-        if (q->f)
-            d.DestroyFence(d.dev, q->f, nullptr);
-        if (q->s)
-            d.DestroySemaphore(d.dev, q->s, nullptr);
-        delete q;
+        Quadro& q = t->quadros[i];
+        if (q.cb)
+        {
+            VkCommandPool pool = d.AchaPool(q.fam);
+            if (pool)
+                d.FreeCommandBuffers(d.dev, pool, 1, &q.cb);
+        }
+        if (q.f)
+            d.DestroyFence(d.dev, q.f, nullptr);
+        if (q.s)
+            d.DestroySemaphore(d.dev, q.s, nullptr);
     }
     delete t;
 }
@@ -744,8 +897,10 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateInstance(const VkInstanceCreateInfo* ci, co
 #define X(n) i->n = reinterpret_cast<PFN_vk##n>(gipa(*out, "vk" #n));
     FUNCOES_INST(X)
 #undef X
-    std::lock_guard<std::mutex> lk(g.mx);
-    g.insts[Chave(*out)] = i;
+    AcquireSRWLockExclusive(&g.mx);
+    if (g.nInsts < kMaxInsts)
+        g.insts[g.nInsts++] = {Chave(*out), i};
+    ReleaseSRWLockExclusive(&g.mx);
     return r;
 }
 
@@ -755,10 +910,14 @@ VKAPI_ATTR void VKAPI_CALL DestroyInstance(VkInstance inst, const VkAllocationCa
     if (!i)
         return;
     const PFN_vkDestroyInstance destroi = i->DestroyInstance;
-    {
-        std::lock_guard<std::mutex> lk(g.mx);
-        g.insts.erase(Chave(inst));
-    }
+    AcquireSRWLockExclusive(&g.mx);
+    for (uint32_t k = 0; k < g.nInsts; ++k)
+        if (g.insts[k].chave == Chave(inst))
+        {
+            g.insts[k] = g.insts[--g.nInsts];
+            break;
+        }
+    ReleaseSRWLockExclusive(&g.mx);
     destroi(inst, a);
     delete i;
 }
@@ -771,8 +930,10 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateWin32Surface(VkInstance inst, const VkWin32
     const VkResult r = i->CreateWin32SurfaceKHR(inst, ci, a, out);
     if (r == VK_SUCCESS)
     {
-        std::lock_guard<std::mutex> lk(g.mx);
-        g.superficies[*out] = ci->hwnd;
+        AcquireSRWLockExclusive(&g.mx);
+        if (g.nSuperficies < kMaxSuperficies)
+            g.superficies[g.nSuperficies++] = {*out, ci->hwnd};
+        ReleaseSRWLockExclusive(&g.mx);
     }
     return r;
 }
@@ -780,10 +941,14 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateWin32Surface(VkInstance inst, const VkWin32
 VKAPI_ATTR void VKAPI_CALL DestroySurface(VkInstance inst, VkSurfaceKHR s, const VkAllocationCallbacks* a)
 {
     Inst* i = AchaInst(Chave(inst));
-    {
-        std::lock_guard<std::mutex> lk(g.mx);
-        g.superficies.erase(s);
-    }
+    AcquireSRWLockExclusive(&g.mx);
+    for (uint32_t k = 0; k < g.nSuperficies; ++k)
+        if (g.superficies[k].sup == s)
+        {
+            g.superficies[k] = g.superficies[--g.nSuperficies];
+            break;
+        }
+    ReleaseSRWLockExclusive(&g.mx);
     if (i)
         i->DestroySurfaceKHR(inst, s, a);
 }
@@ -814,30 +979,44 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice fis, const VkDevice
     // a extensao da memoria externa e so nossa: o jogo nao ve diferenca
     uint32_t n = 0;
     i->EnumerateDeviceExtensionProperties(fis, nullptr, &n, nullptr);
-    std::vector<VkExtensionProperties> tem(n);
+    VkExtensionProperties temPilha[128];
+    VkExtensionProperties* tem = temPilha;
+    bool alocou = false;
+    if (n > 128)
+    {
+        tem = static_cast<VkExtensionProperties*>(HeapAlloc(GetProcessHeap(), 0, n * sizeof(VkExtensionProperties)));
+        alocou = (tem != nullptr);
+        if (!tem) { tem = temPilha; n = 128; }
+    }
     if (n)
-        i->EnumerateDeviceExtensionProperties(fis, nullptr, &n, tem.data());
+        i->EnumerateDeviceExtensionProperties(fis, nullptr, &n, tem);
     auto existe = [&](const char* e) {
         for (uint32_t k = 0; k < n; ++k)
             if (!strcmp(tem[k].extensionName, e))
                 return true;
         return false;
     };
-    std::vector<const char*> nomes(ci->ppEnabledExtensionNames, ci->ppEnabledExtensionNames + ci->enabledExtensionCount);
+    const char* nomes[64];
+    uint32_t nNomes = 0;
+    for (uint32_t k = 0; k < ci->enabledExtensionCount && nNomes < 60; ++k)
+        nomes[nNomes++] = ci->ppEnabledExtensionNames[k];
     auto pede = [&](const char* e) {
-        for (const char* x : nomes)
-            if (!strcmp(x, e))
+        for (uint32_t k = 0; k < nNomes; ++k)
+            if (!strcmp(nomes[k], e))
                 return;
-        if (existe(e))
-            nomes.push_back(e);
+        if (existe(e) && nNomes < 64)
+            nomes[nNomes++] = e;
     };
     pede(VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME);
     pede(VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME);
     pede(VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME);
     pede(VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME);
+    if (alocou)
+        HeapFree(GetProcessHeap(), 0, tem);
+
     VkDeviceCreateInfo novo = *ci;
-    novo.enabledExtensionCount = uint32_t(nomes.size());
-    novo.ppEnabledExtensionNames = nomes.data();
+    novo.enabledExtensionCount = nNomes;
+    novo.ppEnabledExtensionNames = nomes;
     const VkResult r = cria(fis, &novo, a, out);
     if (r != VK_SUCCESS)
         return r;
@@ -853,10 +1032,14 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice fis, const VkDevice
 #undef X
     uint32_t nf = 0;
     i->GetPhysicalDeviceQueueFamilyProperties(fis, &nf, nullptr);
-    d->fams.resize(nf);
-    i->GetPhysicalDeviceQueueFamilyProperties(fis, &nf, d->fams.data());
-    std::lock_guard<std::mutex> lk(g.mx);
-    g.devs[Chave(*out)] = d;
+    if (nf > kMaxFams) nf = kMaxFams;
+    d->nFams = nf;
+    if (nf)
+        i->GetPhysicalDeviceQueueFamilyProperties(fis, &d->nFams, d->fams);
+    AcquireSRWLockExclusive(&g.mx);
+    if (g.nDevs < kMaxDevs)
+        g.devs[g.nDevs++] = {Chave(*out), d};
+    ReleaseSRWLockExclusive(&g.mx);
     return r;
 }
 
@@ -865,22 +1048,27 @@ VKAPI_ATTR void VKAPI_CALL DestroyDevice(VkDevice dev, const VkAllocationCallbac
     Dev* d = AchaDev(Chave(dev));
     if (!d)
         return;
-    {
-        std::lock_guard<std::mutex> lc(g.mxCap);
-        if (g.dono == d)
-            Solta();
-        for (auto& par : d->trocas)
-            SoltaTroca(*d, par.second);
-        d->trocas.clear();
-        for (auto& par : d->pools)
-            d->DestroyCommandPool(dev, par.second, nullptr);
-        d->pools.clear();
-    }
+    AcquireSRWLockExclusive(&g.mxCap);
+    if (g.dono == d)
+        Solta();
+    for (uint32_t k = 0; k < d->nTrocas; ++k)
+        if (d->trocas[k].t)
+            SoltaTroca(*d, d->trocas[k].t);
+    d->nTrocas = 0;
+    for (uint32_t k = 0; k < d->nPools; ++k)
+        d->DestroyCommandPool(dev, d->pools[k].pool, nullptr);
+    d->nPools = 0;
+    ReleaseSRWLockExclusive(&g.mxCap);
+
     const PFN_vkDestroyDevice destroi = d->DestroyDevice;
-    {
-        std::lock_guard<std::mutex> lk(g.mx);
-        g.devs.erase(Chave(dev));
-    }
+    AcquireSRWLockExclusive(&g.mx);
+    for (uint32_t k = 0; k < g.nDevs; ++k)
+        if (g.devs[k].chave == Chave(dev))
+        {
+            g.devs[k] = g.devs[--g.nDevs];
+            break;
+        }
+    ReleaseSRWLockExclusive(&g.mx);
     destroi(dev, a);
     delete d;
 }
@@ -889,8 +1077,9 @@ VKAPI_ATTR void VKAPI_CALL GetDeviceQueue(VkDevice dev, uint32_t fam, uint32_t i
 {
     Dev* d = AchaDev(Chave(dev));
     d->GetDeviceQueue(dev, fam, idx, q);
-    std::lock_guard<std::mutex> lc(g.mxCap);
-    d->filas[*q] = fam;
+    AcquireSRWLockExclusive(&g.mxCap);
+    d->PoeFila(*q, fam);
+    ReleaseSRWLockExclusive(&g.mxCap);
 }
 
 VKAPI_ATTR void VKAPI_CALL GetDeviceQueue2(VkDevice dev, const VkDeviceQueueInfo2* qi, VkQueue* q)
@@ -899,8 +1088,9 @@ VKAPI_ATTR void VKAPI_CALL GetDeviceQueue2(VkDevice dev, const VkDeviceQueueInfo
     d->GetDeviceQueue2(dev, qi, q);
     if (*q)
     {
-        std::lock_guard<std::mutex> lc(g.mxCap);
-        d->filas[*q] = qi->queueFamilyIndex;
+        AcquireSRWLockExclusive(&g.mxCap);
+        d->PoeFila(*q, qi->queueFamilyIndex);
+        ReleaseSRWLockExclusive(&g.mxCap);
     }
 }
 
@@ -929,20 +1119,24 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateSwapchain(VkDevice dev, const VkSwapchainCr
     t->espaco = ci->imageColorSpace;
     t->copiavel = d->extOk && (novo.imageUsage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
     {
-        std::lock_guard<std::mutex> lk(g.mx);
-        const auto it = g.superficies.find(ci->surface);
-        if (it != g.superficies.end())
-            t->raiz = GetAncestor(it->second, GA_ROOT);
+        AcquireSRWLockShared(&g.mx);
+        for (uint32_t k = 0; k < g.nSuperficies; ++k)
+            if (g.superficies[k].sup == ci->surface)
+            {
+                t->raiz = GetAncestor(g.superficies[k].hwnd, GA_ROOT);
+                break;
+            }
+        ReleaseSRWLockShared(&g.mx);
     }
     uint32_t n = 0;
     d->GetSwapchainImagesKHR(dev, *out, &n, nullptr);
-    t->imgs.resize(n);
+    if (n > kMaxImgsTroca) n = kMaxImgsTroca;
+    t->nImgs = n;
     if (n)
-        d->GetSwapchainImagesKHR(dev, *out, &n, t->imgs.data());
-    for (uint32_t i = 0; i < n; ++i)
-        t->q.push_back(new Quadro);
-    std::lock_guard<std::mutex> lc(g.mxCap);
-    d->trocas[*out] = t;
+        d->GetSwapchainImagesKHR(dev, *out, &t->nImgs, t->imgs);
+    AcquireSRWLockExclusive(&g.mxCap);
+    d->PoeTroca(*out, t);
+    ReleaseSRWLockExclusive(&g.mxCap);
     if (t->copiavel)
     {
         AbreMapa();
@@ -962,13 +1156,14 @@ VKAPI_ATTR void VKAPI_CALL DestroySwapchain(VkDevice dev, VkSwapchainKHR sc, con
         return;
     if (sc)
     {
-        std::lock_guard<std::mutex> lc(g.mxCap);
-        const auto it = d->trocas.find(sc);
-        if (it != d->trocas.end())
+        AcquireSRWLockExclusive(&g.mxCap);
+        Troca* t = d->AchaTroca(sc);
+        if (t)
         {
-            SoltaTroca(*d, it->second);
-            d->trocas.erase(it);
+            SoltaTroca(*d, t);
+            d->RemoveTroca(sc);
         }
+        ReleaseSRWLockExclusive(&g.mxCap);
     }
     d->DestroySwapchainKHR(dev, sc, a);
 }
