@@ -34,19 +34,14 @@ class Temporal
     void Garante(ID3D12Device* d, UINT w, UINT h);
     void Reinicia() { valido = false; }
     // a edicao da resposta: orig/fed = o quadro e o proxy que a rede viu (no tamanho da rede). Devolve a em luz linear
-    // (o que a composicao soma; RGBA16F, estado SRV); comCrua: grava tambem a no espaco comprimido (Crua)
+    // (o que a composicao soma; RGBA16F, estado SRV)
     Tex* Edicao(ID3D12GraphicsCommandList* c, Descritores& desc, ID3D12Device* d, Tex& orig, Tex& fed, Tex& resp,
-                const ParamsTemporal& p, bool comCrua);
+                const ParamsTemporal& p);
     bool Valido() const { return valido; }
-    // a edicao da ultima resposta pedida com comCrua, no espaco comprimido x / (1 + luma) (diagnostico). GaranteCrua
-    // antes de usa-la (a exibicao "saida crua", a gravacao, o dump); SoltaCrua com a GPU sem trabalho pendente
-    Tex& Crua() { return crua; }
-    void GaranteCrua(ID3D12Device* d);
-    void SoltaCrua() { crua.Solta(); }
 
   private:
     Passe passeEdicao;
-    Tex crua, linear;
+    Tex linear;
     bool valido = false;
 };
 

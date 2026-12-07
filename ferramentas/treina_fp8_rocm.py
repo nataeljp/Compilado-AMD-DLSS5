@@ -12,8 +12,21 @@ from PIL import Image
 ROOT = pathlib.Path(r'D:\AI_Claude\DLSS5-Overlay')
 ORIG_ASSETS = ROOT / 'bin' / 'runtime' / 'native-game-tiled-assets-orig'
 LIVE_ASSETS = ROOT / 'bin' / 'runtime' / 'native-game-tiled-assets'
+OUT_ASSETS = ROOT / 'bin' / 'runtime' / 'native-game-tiled-assets-treinado'  # o treino exporta aqui; A/B pelo --runtime
 SEP_DIR = ROOT / 'referencia_nvidia' / 'separadas'
 OUT_DIR = ROOT / 'bin' / 'runtime' / 'hip_int4'
+
+
+FQ = True  # simula o FP8 E4M3 do runtime (satura em +-448); gradiente direto (STE)
+def fq(x):
+    if not FQ:
+        return x
+    q = torch.clamp(x, -448.0, 448.0).to(torch.float8_e4m3fn).to(x.dtype)
+    return x + (q - x).detach()
+
+
+def lin(x, w):
+    return F.linear(fq(x), fq(w))
 
 
 def read_asset(stem):
@@ -44,7 +57,7 @@ def qkv_rmsnorm(qkv, qScale, C):
     ss_k = torch.clamp((k * k).sum(dim=-1, keepdim=True), min=6.198883056640625e-5)
     q = q * torch.rsqrt(ss_q) * qScale.view(*([1] * (q.ndim - 2)), nH, 1)
     k = k * torch.rsqrt(ss_k)
-    return q, k, v
+    return fq(q), fq(k), fq(v)
 
 
 def spatial_pad_to_win(x, sx, sy):
@@ -101,23 +114,23 @@ class SwinBlock(nn.Module):
         sy = 4 if (shift & 2) else 0
         xw, nHw, nWw, _, _ = spatial_pad_to_win(x, sx, sy)
 
-        y = F.linear(xw, self.wExp)
+        y = lin(xw, self.wExp)
         y = ffn_act(y)
-        y = F.linear(y, self.wCon)
+        y = lin(y, self.wCon)
         if not self.is_c32:
-            y = F.linear(y, self.wProj)
+            y = lin(y, self.wProj)
         feat = y + xw * self.ffnScale
 
-        qkv = F.linear(feat, self.wQkv)
+        qkv = lin(feat, self.wQkv)
         q, k, v = qkv_rmsnorm(qkv, self.qScale, C)  # [BW, 64, nH, 32]
         q = q.permute(0, 2, 1, 3)  # [BW, nH, 64, 32]
         k = k.permute(0, 2, 3, 1)  # [BW, nH, 32, 64]
         v = v.permute(0, 2, 1, 3)
         sc = torch.clamp(torch.matmul(q, k) + self.relBias.unsqueeze(0), -6.0, 6.0)
-        probs = F.softmax(sc, dim=-1)
+        probs = fq(F.softmax(sc, dim=-1))
         av = torch.matmul(probs, v).permute(0, 2, 1, 3).reshape(xw.shape[0], 64, C)
-        out = F.linear(av, self.wAttnProj) + feat * self.attnScale
-        return spatial_unpad(out, B, nHw, nWw, H, W, sx, sy)
+        out = lin(av, self.wAttnProj) + feat * self.attnScale
+        return fq(spatial_unpad(out, B, nHw, nWw, H, W, sx, sy))
 
 
 class C512Block(nn.Module):
@@ -149,26 +162,26 @@ class C512Block(nn.Module):
         xw, nHw, nWw, _, _ = spatial_pad_to_win(x, sx, sy)  # [BW, 64, 512]
         M = xw.shape[0]
 
-        y = F.linear(xw, self.wMix).view(M, 64, 8, 64)
+        y = lin(xw, self.wMix).view(M, 64, 8, 64)
         # batched group matmul: [8, M*64, 64] @ [8, 64, 256]
         yg = y.permute(2, 0, 1, 3).reshape(8, M * 64, 64)
         yg = torch.bmm(yg, self.wExpG.transpose(1, 2))
         yg = ffn_act(yg)
         yg = torch.bmm(yg, self.wConG.transpose(1, 2))
         y = yg.view(8, M, 64, 64).permute(1, 2, 0, 3).reshape(M, 64, 512)
-        y = F.linear(y, self.wProj)
+        y = lin(y, self.wProj)
         feat = y + xw * self.ffnScale
 
-        qkv = F.linear(feat, self.wQkv)
+        qkv = lin(feat, self.wQkv)
         q, k, v = qkv_rmsnorm(qkv, self.qScale, 512)
         q = q.permute(0, 2, 1, 3)
         k = k.permute(0, 2, 3, 1)
         v = v.permute(0, 2, 1, 3)
         sc = torch.clamp(torch.matmul(q, k) + self.relBias.unsqueeze(0), -6.0, 6.0)
-        probs = F.softmax(sc, dim=-1)
+        probs = fq(F.softmax(sc, dim=-1))
         av = torch.matmul(probs, v).permute(0, 2, 1, 3).reshape(M, 64, 512)
-        out = F.linear(av, self.wAttnProj) + feat * self.attnScale
-        return spatial_unpad(out, B, nHw, nWw, H, W, sx, sy)
+        out = lin(av, self.wAttnProj) + feat * self.attnScale
+        return fq(spatial_unpad(out, B, nHw, nWw, H, W, sx, sy))
 
 
 class VitBlock(nn.Module):
@@ -188,20 +201,20 @@ class VitBlock(nn.Module):
 
     def forward(self, x):
         # x: [B, M, 1024]
-        y = F.linear(x, self.wExp)
+        y = lin(x, self.wExp)
         y = ffn_act(y)
-        y = F.linear(y, self.wCon)
+        y = lin(y, self.wCon)
         feat = y + x * self.ffnScale
 
-        qkv = F.linear(feat, self.wQkv)
-        q, k, v = qkv_rmsnorm(qkv, self.qScale, 1024)  # [B, M, 32, 32]
+        qkv = lin(feat, self.wQkv)
+        q, k, v = qkv_rmsnorm(qkv, self.qScale * 5.65625, 1024)  # ViT: q normalizado x sqrt(32) x escala (native_vit_qkv_reference)  # [B, M, 32, 32]
         q = q.permute(0, 2, 1, 3)  # [B, 32, M, 32]
         k = k.permute(0, 2, 3, 1)  # [B, 32, 32, M]
         v = v.permute(0, 2, 1, 3)
         sc = torch.clamp(torch.matmul(q, k), -3.0, 3.0)
-        probs = F.softmax(sc, dim=-1)
+        probs = fq(F.softmax(sc, dim=-1))
         av = torch.matmul(probs, v).permute(0, 2, 1, 3).reshape(*x.shape)
-        return F.linear(av, self.wAttnProj) + feat * self.attnScale
+        return fq(lin(av, self.wAttnProj) + feat * self.attnScale)
 
 
 def down2x(x):
@@ -213,7 +226,7 @@ def down2x(x):
 def up2x_skip(x, skip, s):
     # x: [B, h, w, C], skip: [B, 2h, 2w, C]
     up = x.repeat_interleave(2, dim=1).repeat_interleave(2, dim=2)
-    return up + skip * s
+    return fq(up + skip * s)
 
 
 def pcg_noise(H, W, device):
@@ -303,7 +316,7 @@ class DLSS5Net71(nn.Module):
         zeros = torch.zeros_like(r)
         c0078 = ones * 0.0078125
         f = torch.stack([g1, g2, g, b, g0, ones, c0078, ones, r, g, ones, ones, b, r, ones, zeros], dim=-1)
-        x = F.linear(f, self.blocks['block0'].wMat)
+        x = lin(f, self.blocks['block0'].wMat)
         x = self.blocks['block0'](x, 0)
         skip0 = x
 
@@ -312,30 +325,30 @@ class DLSS5Net71(nn.Module):
         for i in range(1, 5):
             x = self.blocks[f'block{i}'](x, encSh[i - 1])
         skip0_half = x
-        x = F.linear(down2x(x), self.ds4_w)
+        x = lin(down2x(x), self.ds4_w)
         skip1 = x
 
         for i in range(5, 9):
             x = self.blocks[f'block{i}'](x, encSh[i - 5])
         skip1 = x
-        x = F.linear(down2x(x), self.ds8_w)
+        x = lin(down2x(x), self.ds8_w)
 
         for i in range(9, 15):
             x = self.blocks[f'block{i}'](x, encSh[i - 9])
         skip2 = x
-        x = F.linear(down2x(x), self.ds14_w)
+        x = lin(down2x(x), self.ds14_w)
 
         for i in range(15, 23):
             x = self.blocks[f'block{i}'](x, encSh[i - 15])
         skip3 = x
-        x = F.linear(down2x(x), self.ds22_w)
+        x = lin(down2x(x), self.ds22_w)
 
         for i in range(23, 31):
             x = self.blocks[f'block{i}'](x, encSh[i - 23])
         skip4 = x
 
         # ViT stage with vit_gather_grid
-        xv = F.linear(down2x(x), self.head_w)  # [B, h64, w64, 1024]
+        xv = lin(down2x(x), self.head_w)  # [B, h64, w64, 1024]
         h64, w64 = xv.shape[1], xv.shape[2]
         vw = (w64 + 3) & ~3
         vh = (h64 + 3) & ~3
@@ -344,7 +357,7 @@ class DLSS5Net71(nn.Module):
         t = torch.arange(vh * vw, device=rgb.device)
         raster = (t & ~15) | ((t & 1) << 3) | ((t & 14) >> 1)
         c = torch.arange(1024, device=rgb.device)
-        ch = (c & ~31) | ((c & 1) << 1) | ((c & 2) >> 1) | ((c & 4) << 2) | ((c & 24) >> 1)
+        ch = c if os.environ.get('VIT_CH', '0') == '0' else (c & ~31) | ((c & 1) << 1) | ((c & 2) >> 1) | ((c & 4) << 2) | ((c & 24) >> 1)
         xg = xvp[:, raster][:, :, ch]
         for i in range(31, 39):
             xg = self.blocks[f'block{i}'](xg)
@@ -353,22 +366,22 @@ class DLSS5Net71(nn.Module):
         xung[:, raster.unsqueeze(-1), ch.unsqueeze(0)] = xg
         x_vit = xung.view(B, vh, vw, 1024)[:, :h64, :w64, :]
 
-        x = up2x_skip(F.linear(x_vit, self.up39_w), skip4, self.up39_s)
+        x = up2x_skip(lin(x_vit, self.up39_w), skip4, self.up39_s)
         for i in range(40, 48):
             x = self.blocks[f'block{i}'](x, encSh[i - 40])
 
         decSh = [0, 3, 1, 2, 0, 3, 1, 2, 1, 2, 0, 3, 1, 2, 0, 3, 1, 2]
         sh_i = 0
-        x = up2x_skip(F.linear(x, self.up48_w), skip3, self.up48_s)
+        x = up2x_skip(lin(x, self.up48_w), skip3, self.up48_s)
         for i in range(48, 56):
             x = self.blocks[f'block{i}'](x, decSh[sh_i]); sh_i += 1
-        x = up2x_skip(F.linear(x, self.up56_w), skip2, self.up56_s)
+        x = up2x_skip(lin(x, self.up56_w), skip2, self.up56_s)
         for i in range(56, 62):
             x = self.blocks[f'block{i}'](x, decSh[sh_i]); sh_i += 1
-        x = up2x_skip(F.linear(x, self.up62_w), skip1, self.up62_s)
+        x = up2x_skip(lin(x, self.up62_w), skip1, self.up62_s)
         for i in range(62, 66):
             x = self.blocks[f'block{i}'](x, decSh[sh_i]); sh_i += 1
-        x = up2x_skip(F.linear(x, self.up66_w), skip0_half, self.up66_s)
+        x = up2x_skip(lin(x, self.up66_w), skip0_half, self.up66_s)
         for i in range(66, 70):
             x = self.blocks[f'block{i}'](x, encSh[i - 66])
 
@@ -400,24 +413,41 @@ class VGGLoss(nn.Module):
         return loss / 3.0
 
 
-def export_model_to_assets(model):
+def export_model_to_assets(model, out_dir=None):
+    # nunca no lugar: pasta nova = copia inteira do -orig (pesos, HIP\, codec) + so os arquivos treinados por cima
+    import shutil
+    out = pathlib.Path(out_dir) if out_dir else OUT_ASSETS
+    if out.exists():
+        shutil.rmtree(out)
+    shutil.copytree(LIVE_ASSETS, out, ignore=shutil.ignore_patterns('logs', 'shader-cache'))  # HIP\ e codec da pasta ativa
+    for p in ORIG_ASSETS.iterdir():  # pesos sempre a partir do original
+        shutil.copy2(p, out / p.name)
+
     def save_stem(stem, patches):
         p32 = ORIG_ASSETS / f'{stem}.f32'
         p16 = ORIG_ASSETS / f'{stem}.f16'
         if p32.exists():
             arr = np.fromfile(p32, dtype=np.float32).copy()
             for off, t in patches:
-                d = t.detach().float().cpu().numpy().ravel()
+                d = t.detach().float()
+                if d.dim() >= 2 and stem != 'post70-head':  # o runtime exige matriz em FP8 E4M3 exato
+                    d = d.clamp(-448.0, 448.0).to(torch.float8_e4m3fn).float()
+                d = d.cpu().numpy().ravel()
                 arr[off:off + d.size] = d
-            arr.tofile(LIVE_ASSETS / f'{stem}.f32')
+            arr.tofile(out / f'{stem}.f32')
         elif p16.exists():
             arr = np.fromfile(p16, dtype=np.float16).astype(np.float32)
             for off, t in patches:
-                d = t.detach().float().cpu().numpy().ravel()
+                d = t.detach().float()
+                if d.dim() >= 2 and stem != 'post70-head':  # o runtime exige matriz em FP8 E4M3 exato
+                    d = d.clamp(-448.0, 448.0).to(torch.float8_e4m3fn).float()
+                d = d.cpu().numpy().ravel()
                 arr[off:off + d.size] = d
-            arr.astype(np.float16).tofile(LIVE_ASSETS / f'{stem}.f16')
+            arr.astype(np.float16).tofile(out / f'{stem}.f16')
 
     for i in range(70):
+        if i == 39:  # nao existe block39 (o decoder39 e up39_w/up39_s)
+            continue
         stem = f'block{i}'
         b = model.blocks[stem]
         if i <= 4 or i >= 66:
@@ -503,10 +533,11 @@ def main():
         with torch.no_grad():
             psnrs = []
             for name_p, inp, ref in pairs:
-                pin = F.interpolate(inp.permute(2,0,1).unsqueeze(0), size=(1024, 960), mode='area').permute(0,2,3,1)
-                pref = F.interpolate(ref.permute(2,0,1).unsqueeze(0), size=(1024, 960), mode='area').permute(0,2,3,1)
-                pr = model(pin)
-                mse = float(F.mse_loss(pr, pref).item())
+                mse = 0.0
+                for ry, rx in rois_focus[name_p]:  # recortes fixos de 512 nas regioes de rosto/olho/cabelo
+                    y0 = max(0, min(H - 512, ry)); x0 = max(0, min(W - 512, rx))
+                    pr = model(inp[y0:y0 + 512, x0:x0 + 512].unsqueeze(0))
+                    mse += float(F.mse_loss(pr, ref[y0:y0 + 512, x0:x0 + 512].unsqueeze(0)).item()) / 3
                 psnrs.append(10.0 * np.log10(1.0 / max(mse, 1e-12)))
             return psnrs
 
@@ -558,18 +589,14 @@ def main():
                 ps = eval_val()
                 print(f'  [Rodada {rnd}/{args.rounds} | Step {step:3d}/{args.steps_per_round}] {time.perf_counter()-t0:.1f}s | Loss={total_loss/2:.4f} | PSNR_2x={ps[0]:.2f} dB | PSNR_2xb={ps[1]:.2f} dB')
 
+        ck = ROOT / 'bin' / 'runtime' / 'treino_ckpt'; ck.mkdir(parents=True, exist_ok=True)
+        torch.save(model.state_dict(), ck / f'rodada{rnd}.pt')
+        export_model_to_assets(model, ck / f'assets_rodada{rnd}')  # cada rodada vira uma pasta de pesos testavel no runtime
+
     # Exportar para o runtime FP8 (native-game-tiled-assets)
     export_model_to_assets(model)
-    print(f'Pesos treinados ({args.rounds}x +-{int(args.margin*100)}%) exportados para {LIVE_ASSETS}')
+    print(f'Pesos treinados ({args.rounds}x +-{int(args.margin*100)}%) exportados para {OUT_ASSETS}')
 
-    # Salvar predicoes em resolucao completa (1843x2000 -> mirror-pad 1856x2048)
-    with torch.no_grad():
-        for name_p, inp, ref in pairs:
-            pad_h, pad_w = 2048 - H, 1856 - W
-            pin_full = F.pad(inp.permute(2, 0, 1).unsqueeze(0), (0, pad_w, 0, pad_h), mode='reflect').permute(0, 2, 3, 1)
-            out_full = model(pin_full)[0, :H, :W, :].clamp(0, 1).cpu().numpy()
-            Image.fromarray((out_full * 255.0 + 0.5).astype(np.uint8)).save(OUT_DIR / f'rocm_pred_{name_p}.png')
-    print('Predicoes full-res salvas em', OUT_DIR)
 
 
 if __name__ == '__main__':

@@ -1,13 +1,25 @@
 #include "Overlay.h"
+#include <atomic>
 
 namespace ov {
+
+// estado Painel da maquina de entrada: o overlay em tela cheia segura os cliques fora do painel (o jogo nao os ve)
+static std::atomic<bool> g_captura{false}, g_cliqueFora{false};
 
 static LRESULT CALLBACK ProcOverlay(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     switch (m)
     {
     case WM_NCHITTEST:
-        return HTTRANSPARENT; // nenhum clique fica no overlay
+        return g_captura ? HTCLIENT : HTTRANSPARENT;
+    case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: case WM_MBUTTONDOWN: case WM_XBUTTONDOWN:
+        g_cliqueFora = true;
+        return 0;
+    case WM_LBUTTONUP: case WM_RBUTTONUP: case WM_MBUTTONUP: case WM_XBUTTONUP: case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL:
+        return 0;
+    case WM_SETCURSOR:
+        SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+        return TRUE;
     case WM_MOUSEACTIVATE:
         return MA_NOACTIVATE;
     case WM_ERASEBKGND:
@@ -26,8 +38,10 @@ bool Overlay::Cria(Gpu& g, HINSTANCE inst)
     wc.lpszClassName = L"DLSS5OverlayJanela";
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     RegisterClassExW(&wc);
-    // WS_EX_TRANSPARENT + WM_NCHITTEST HTTRANSPARENT: cliques atravessam; NOREDIRECTIONBITMAP sem WS_EX_LAYERED para DComp HDR/SDR exato
-    hwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TRANSPARENT |
+    // estado Jogo: WS_EX_LAYERED + WS_EX_TRANSPARENT, o mouse atravessa para a janela de outro processo (o jogo). So o TRANSPARENT (ou
+    // HTTRANSPARENT) vale apenas entre janelas da mesma thread: sem o LAYERED a janela em tela cheia engolia o mouse do jogo.
+    // NOREDIRECTIONBITMAP: so o conteudo do DirectComposition
+    hwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT |
                                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
                            wc.lpszClassName, L"DLSS5 Overlay", WS_POPUP, 0, 0, 64, 64, nullptr, nullptr, inst, nullptr);
     if (!hwnd)
@@ -35,6 +49,7 @@ bool Overlay::Cria(Gpu& g, HINSTANCE inst)
         Log("overlay", Fmt("CreateWindowEx falhou: %lu", GetLastError()));
         return false;
     }
+    SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
     Ck(DCompositionCreateDevice(nullptr, IID_PPV_ARGS(&dcomp)), "DCompositionCreateDevice");
     Ck(dcomp->CreateTargetForHwnd(hwnd, TRUE, &alvo), "CreateTargetForHwnd");
     Ck(dcomp->CreateVisual(&visual), "CreateVisual");
@@ -61,19 +76,6 @@ void Overlay::Destroi()
     if (hwnd)
         DestroyWindow(hwnd);
     hwnd = nullptr;
-}
-
-void Overlay::SoltaSwapchain()
-{
-    if (!sc)
-        return;
-    gpu->Espera();
-    for (auto& b : buffers)
-        b.Reset();
-    visual->SetContent(nullptr);
-    dcomp->Commit();
-    sc.Reset();
-    w = h = 0;
 }
 
 void Overlay::CriaSwapchain(UINT w_, UINT h_, DXGI_FORMAT f)
@@ -164,5 +166,25 @@ void Overlay::Apresenta()
     if (sc)
         sc->Present(0, 0);
 }
+
+} // namespace ov
+
+namespace ov {
+
+void Overlay::CapturaEntrada(bool sim)
+{
+    if (!hwnd || sim == g_captura.load())
+        return;
+    g_captura = sim;
+    // so com o TRANSPARENT fora o Windows testa o clique nesta janela (e o WM_NCHITTEST decide)
+    LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    ex = sim ? (ex & ~LONG_PTR(WS_EX_TRANSPARENT)) : (ex | WS_EX_TRANSPARENT);
+    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
+    SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    if (!sim)
+        g_cliqueFora = false;
+}
+
+bool Overlay::PegaCliqueFora() { return g_cliqueFora.exchange(false); }
 
 } // namespace ov

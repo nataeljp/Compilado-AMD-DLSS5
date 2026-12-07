@@ -3,8 +3,6 @@
 #pragma once
 #include "Comum.h"
 #include "Config.h"
-#include "Gancho.h"
-#include "buffer/Protocolo.h"
 
 struct ImFont;
 
@@ -14,7 +12,6 @@ struct EstadoPainel
 {
     std::wstring placa;
     std::wstring alvo;           // titulo da janela capturada ("" = nenhuma)
-    float dnAmpAuto = 0.5f, dnCasAuto = 0.f, dnPadrao[6] = {1.f, 1.f, 65504.f, 50.f, 0.f, 0.01f}; // os valores automaticos do denoise
     std::string exe;             // processo do jogo (dono do perfil); "" sem jogo
     // perfis (bin\perfis\<nome>.json, de todos os jogos), em UTF-8
     std::vector<std::string> perfis;
@@ -26,26 +23,17 @@ struct EstadoPainel
     UINT janelaW = 0, janelaH = 0, redeW = 0, redeH = 0;
     double msMedio = 0, fps = 0;
     double fracaoRede = 1; // fracao dos quadros com resposta nova da rede
-    int fonte = 0;               // Modo de Rede: 0 captura de video, 1 captura de buffer
-    std::string estadoBuffer;    // estado da captura de buffer
-    // a rede da sessao (o que vale ate religar) e a memoria de video do overlay
-    int alturaSessao = 0;
-    bool pequenaSessao = false;
-    int passesSessao = 1;
-    bool completaSessao = true;
     std::string historicoRede;   // estado do historico da propria rede ("" = desligado e sem mudanca pendente)
     bool historicoAtivo = false; // DLSS5_TEMPORAL_MODE=1 nesta sessao (a forca do historico vale)
     std::string memoria;         // uso e orcamento de VRAM do overlay
     std::string avisoMemoria;    // VRAM acima do orcamento (so aviso: a rede continua); "" = dentro
-    std::string avisoPastaJogo; // o que saiu da pasta do jogo (a DLL antiga da geracao de quadros)
     std::string exeEscolhido;   // o executavel escolhido: o overlay liga sozinho quando ele abrir ("" = nenhum)
-    std::string formatoAgora;   // os formatos em uso neste quadro
-    bool camadaVulkan = false;  // a camada Vulkan registrada enquanto o overlay esta aberto
 };
 
 struct AcoesPainel
 {
-    bool aplicaRede = false; // os ajustes de rede (tamanho, rede, passes) valem ja: refaz a sessao sem religar
+    bool mexeu = false; // algum ajuste mexido neste quadro: a tela parada e reprocessada para o ajuste aparecer ja
+    bool aplicaRede = false; // os ajustes de rede (tamanho, rede) valem ja: refaz a sessao sem religar
     HWND ligar = nullptr; // captura esta janela
     bool desligar = false;
     bool sair = false;
@@ -60,8 +48,6 @@ struct AcoesPainel
     bool ocultaMudou = false;
     std::wstring exeNovo;      // escolheu um executavel na janela de arquivos
     bool exeEsquecer = false;
-    bool camadaMudou = false;
-    bool camadaValor = false;
 };
 
 class Painel
@@ -72,36 +58,38 @@ class Painel
     // desenha e apresenta; devolve o que o usuario pediu
     AcoesPainel Quadro(Config& cfg, const EstadoPainel& e);
     HWND Janela() const { return hwnd; }
-    // Ctrl+Shift+P: com o jogo em primeiro plano, abre SEM tirar o foco dele (o jogo nao pausa no menu e a rede
-    // continua visivel): o mouse fica com o painel (Gancho) ate Esc ou Ctrl+Shift+P. Fora do jogo (bandeja, area de
-    // trabalho) abre com foco, como antes. Aberto -> fecha e devolve o mouse ao jogo.
+    // Ctrl+Shift+P: abre com o foco (cursor do Windows, teclado e clique no painel; o jogo sem foco nao ve clique).
+    // Clique fora vai para a janela de baixo. Aberto e em foco -> fecha e devolve o foco ao jogo.
     void Alterna();
+    // Maquina de estados da entrada (como o Alt+Z da NVIDIA):
+    //   Jogo     -> overlay deixa o mouse e o teclado passarem; painel escondido (ou so visivel, sem foco)
+    //   Abrindo  -> guarda foco e cursor do jogo, pega o foco, solta o cursor, leva ao painel, aparece em 120 ms
+    //   Painel   -> entrada exclusiva: teclado e clique no painel; o overlay em tela cheia segura os cliques fora dele
+    //               (o jogo nunca os ve) e um clique fora fecha. Alt+Tab para outro programa tambem fecha
+    //   Fechando -> ignora entrada, some em 100 ms, devolve cursor e foco ao jogo -> Jogo
+    bool CapturaEntrada() const { return entrada != Entrada::Jogo; }
+    void CliqueFora(); // o overlay segurou um clique fora do painel
     void Esconde(bool devolveFoco = true);
     void DefineJogo(HWND j) { jogo = j; }
-    void DefineAtalhos(const UINT vk[6]) { gancho.DefineAtalhos(vk); }
     void DefineAutoOculto(bool sim);  // some enquanto o jogo esta fora de foco (Alt+Tab, minimizado)
-    // captura de buffer: o modulo dentro do jogo entrega o mouse ao painel (o jogo le entrada bruta e o cursor do
-    // sistema nem anda); nullptr = sem modulo
-    void DefineMouseJogo(dlss5ov::Cabecalho* c);
     void Ancora(HWND alvo);           // encosta na direita do monitor de `alvo` (ou do principal)
     // icone na bandeja do sistema: clique esquerdo mostra/esconde o painel; direito abre o menu (Sair fecha o app)
     void DicaBandeja(const std::wstring& dica);
 
   private:
+    enum class Entrada { Jogo, Abrindo, Painel, Fechando };
+    Entrada entrada = Entrada::Jogo;
+    ULONGLONG transicao = 0;   // inicio do estado atual
+    HWND focoAntes = nullptr;  // quem tinha o foco ao abrir (recebe de volta)
+    POINT cursorAntes{};
+    bool devolveAoFechar = true;
+    float alfa = 1.f;
+    void Abre();
+    void Fecha(bool devolveFoco);
+    void Some();
+    void Passo();
     void Redimensiona(UINT w, UINT h);
     void Aplica();
-    bool JogoNaFrente() const;
-    Gancho gancho;
-    dlss5ov::Cabecalho* mouseJogo = nullptr;
-    uint32_t desceVisto[3] = {}, sobeVisto[3] = {};
-    ULONGLONG ultimoBruto = 0; // ultima vez que veio movimento bruto do jogo (com ele, o do cursor e ignorado)
-    // o jogo nao le o mouse por entrada bruta (GameInput?): o modulo nao ve nada; o gancho do Windows volta a segurar
-    uint32_t eventosAoAbrir = 0;
-    int movesSemJogo = 0;
-    bool jogoSemBruta = false;
-    long brutoDx = 0, brutoDy = 0;   // diagnostico: movimento recebido do jogo nesta abertura
-    ULONGLONG vigiaFocoAte = 0;      // fechado sobre o jogo: devolve o foco se o Windows ativar outra janela logo depois
-    bool semFoco = false; // aberto sobre o jogo sem tirar o foco dele (mouse pelo gancho)
     void CriaBandeja();
     std::wstring dicaBandeja;
     bool avisouBandeja = false;

@@ -518,34 +518,6 @@ bool Segmentos(const char* id, const char* const* nomes, int n, int* sel, float 
     return mudou;
 }
 
-// tecla virtual -> tecla do ImGui (so as que um campo de texto usa)
-ImGuiKey TeclaImGui(UINT vk)
-{
-    switch (vk)
-    {
-    case VK_BACK: return ImGuiKey_Backspace;
-    case VK_DELETE: return ImGuiKey_Delete;
-    case VK_RETURN: return ImGuiKey_Enter;
-    case VK_ESCAPE: return ImGuiKey_Escape;
-    case VK_TAB: return ImGuiKey_Tab;
-    case VK_LEFT: return ImGuiKey_LeftArrow;
-    case VK_RIGHT: return ImGuiKey_RightArrow;
-    case VK_UP: return ImGuiKey_UpArrow;
-    case VK_DOWN: return ImGuiKey_DownArrow;
-    case VK_HOME: return ImGuiKey_Home;
-    case VK_END: return ImGuiKey_End;
-    case VK_SHIFT: case VK_LSHIFT: return ImGuiKey_LeftShift;
-    case VK_RSHIFT: return ImGuiKey_RightShift;
-    case VK_CONTROL: case VK_LCONTROL: return ImGuiKey_LeftCtrl;
-    case VK_RCONTROL: return ImGuiKey_RightCtrl;
-    case 'A': return ImGuiKey_A;
-    case 'C': return ImGuiKey_C;
-    case 'V': return ImGuiKey_V;
-    case 'X': return ImGuiKey_X;
-    case 'Z': return ImGuiKey_Z;
-    default: return ImGuiKey_None;
-    }
-}
 
 bool Botao(const char* rot, float largura = 0.f, bool destaque = false)
 {
@@ -734,82 +706,6 @@ void Painel::Aplica()
             SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
                          SWP_HIDEWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
     }
-    // o mouse so fica com o painel enquanto ele esta na tela sobre o jogo (Alt+Tab o esconde e solta o mouse)
-    const bool querGancho = v && semFoco;
-    if (mouseJogo)
-    {
-        mouseJogo->painelAberto = querGancho ? 1u : 0u;
-        if (querGancho)
-        {
-            // o que o jogo acumulou antes de abrir nao conta
-            InterlockedExchange(reinterpret_cast<volatile LONG*>(&mouseJogo->mouseDx), 0);
-            InterlockedExchange(reinterpret_cast<volatile LONG*>(&mouseJogo->mouseDy), 0);
-            InterlockedExchange(reinterpret_cast<volatile LONG*>(&mouseJogo->mouseRoda), 0);
-            for (int i = 0; i < 3; ++i)
-                desceVisto[i] = mouseJogo->botaoDesce[i], sobeVisto[i] = mouseJogo->botaoSobe[i];
-            eventosAoAbrir = mouseJogo->mouseEventos;
-            movesSemJogo = 0;
-            brutoDx = brutoDy = 0;
-        }
-        else
-        {
-            Log("painel", Fmt("mouse do jogo nesta abertura: %u eventos, dx %ld dy %ld",
-                              mouseJogo->mouseEventos - eventosAoAbrir, brutoDx, brutoDy));
-        }
-    }
-    if (querGancho && !gancho.Ligado())
-    {
-        RECT r{};
-        GetWindowRect(hwnd, &r);
-        // tecla que ficou apertada quando o painel fechou da ultima vez (a soltura foi para o jogo)
-        if (ImGui::GetCurrentContext())
-            ImGui::GetIO().ClearInputKeys();
-        gancho.Liga(r);
-    }
-    else if (!querGancho && gancho.Ligado())
-        gancho.Desliga();
-}
-
-void Painel::DefineMouseJogo(dlss5ov::Cabecalho* c)
-{
-    if (c && jogoSemBruta)
-        c = nullptr; // ja visto: este jogo nao passa o mouse pela entrada bruta
-    if (c == mouseJogo)
-        return;
-    if (mouseJogo)
-        mouseJogo->painelAberto = 0;
-    mouseJogo = c;
-    if (c)
-        for (int i = 0; i < 3; ++i)
-            desceVisto[i] = c->botaoDesce[i], sobeVisto[i] = c->botaoSobe[i];
-    gancho.EngoleMouse(c == nullptr);
-}
-
-// a janela em primeiro plano e o jogo (ou, sem jogo ligado, um programa qualquer que nao seja a area de trabalho, a
-// barra de tarefas ou o proprio overlay): abrir o painel nao pode tirar o foco dela
-bool Painel::JogoNaFrente() const
-{
-    HWND fg = GetForegroundWindow();
-    if (!fg || fg == hwnd)
-        return false;
-    DWORD pf = 0;
-    GetWindowThreadProcessId(fg, &pf);
-    if (pf == GetCurrentProcessId())
-        return false;
-    if (jogo && IsWindow(jogo))
-    {
-        DWORD pj = 0;
-        GetWindowThreadProcessId(jogo, &pj);
-        if (pj == pf)
-            return true;
-    }
-    wchar_t c[96] = {};
-    GetClassNameW(fg, c, 96);
-    for (const wchar_t* s : {L"Progman", L"WorkerW", L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd", L"NotifyIconOverflowWindow",
-                             L"TopLevelWindowForOverflowXamlIsland", L"Windows.UI.Core.CoreWindow", L"XamlExplorerHostIslandWindow"})
-        if (!wcscmp(c, s))
-            return false;
-    return true;
 }
 
 // Traz `h` para o primeiro plano mesmo com outro processo (o jogo) em foco: o Windows recusa SetForegroundWindow de
@@ -828,37 +724,75 @@ static void Foca(HWND h)
         AttachThreadInput(tEu, tFg, FALSE);
 }
 
+static bool DoNossoProcesso(HWND h)
+{
+    DWORD p = 0;
+    GetWindowThreadProcessId(h, &p);
+    return p == GetCurrentProcessId();
+}
+
 void Painel::Alterna()
 {
     if (!hwnd)
         return;
-    if (IsWindowVisible(hwnd) && (GetForegroundWindow() == hwnd || semFoco))
-    {
+    if (entrada == Entrada::Abrindo || entrada == Entrada::Painel || (IsWindowVisible(hwnd) && GetForegroundWindow() == hwnd))
         Esconde(true);
-        return;
-    }
-    usuarioQuer = true;
-    autoOculto = false; // pedido explicito (atalho, bandeja): vale mesmo com o foco fora do jogo
-    semFoco = JogoNaFrente();
-    Aplica();
-    if (semFoco)
-    {
-        Log("painel", Fmt("aberto sem tirar o foco do jogo (mouse no painel; Esc ou Ctrl+Shift+P devolve)%s",
-                          mouseJogo ? "; mouse pelo modulo do jogo" : "; mouse pelo Windows"));
-        return;
-    }
-    Foca(hwnd);
-    // o jogo prende o cursor na janela dele (ClipCursor) enquanto tem o foco; sem o foco, solta: garante
-    ClipCursor(nullptr);
+    else if (entrada == Entrada::Jogo)
+        Abre();
 }
 
-void Painel::Esconde(bool devolveFoco)
+void Painel::Abre()
+{
+    HWND fg = GetForegroundWindow();
+    focoAntes = fg && !DoNossoProcesso(fg) ? fg : nullptr;
+    GetCursorPos(&cursorAntes);
+    usuarioQuer = true;
+    autoOculto = false; // pedido explicito (atalho, bandeja): vale mesmo com o foco fora do jogo
+    entrada = Entrada::Abrindo;
+    transicao = GetTickCount64();
+    alfa = 0.f;
+    Aplica();
+    Foca(hwnd);
+    // o jogo prende o cursor na janela dele (ClipCursor) enquanto tem o foco; sem o foco solta: garante, e leva o cursor
+    // ao painel
+    ClipCursor(nullptr);
+    RECT r{};
+    if (GetWindowRect(hwnd, &r))
+        SetCursorPos((r.left + r.right) / 2, r.top + (r.bottom - r.top) / 3);
+}
+
+void Painel::Fecha(bool devolveFoco)
+{
+    if (entrada != Entrada::Abrindo && entrada != Entrada::Painel)
+        return;
+    entrada = Entrada::Fechando;
+    transicao = GetTickCount64();
+    devolveAoFechar = devolveFoco;
+}
+
+void Painel::CliqueFora()
+{
+    Fecha(true);
+}
+
+// fim do fechamento: some, e so entao o cursor e o foco voltam ao jogo (nada da entrada do painel chega a ele)
+void Painel::Some()
 {
     usuarioQuer = false;
     Aplica();
-    const bool estavaSemFoco = semFoco;
-    semFoco = false;
-    if (!avisouBandeja && devolveFoco && !estavaSemFoco) // sobre o jogo, a notificacao puxava o foco para a barra
+    entrada = Entrada::Jogo;
+    alfa = 1.f;
+    if (devolveAoFechar)
+    {
+        HWND volta = focoAntes && IsWindow(focoAntes) ? focoAntes : jogo;
+        if (volta && IsWindow(volta) && !IsIconic(volta))
+        {
+            SetCursorPos(cursorAntes.x, cursorAntes.y);
+            Foca(volta);
+        }
+    }
+    focoAntes = nullptr;
+    if (!avisouBandeja && devolveAoFechar) // sobre o jogo, a notificacao puxava o foco para a barra
     {
         avisouBandeja = true;
         NOTIFYICONDATAW n{sizeof n};
@@ -871,18 +805,48 @@ void Painel::Esconde(bool devolveFoco)
                   _TRUNCATE);
         Shell_NotifyIconW(NIM_MODIFY, &n);
     }
-    if (devolveFoco && jogo && IsWindow(jogo) && !IsIconic(jogo))
+}
+
+void Painel::Passo()
+{
+    const ULONGLONG t = GetTickCount64() - transicao;
+    switch (entrada)
     {
-        // aberto com foco: devolve; aberto sobre o jogo: so se algo tirou o foco dele ao esconder
-        DWORD pj = 0, pf = 0;
-        GetWindowThreadProcessId(jogo, &pj);
-        if (HWND fg = GetForegroundWindow())
-            GetWindowThreadProcessId(fg, &pf);
-        if (!estavaSemFoco || pf != pj)
-            Foca(jogo);
-        else
-            vigiaFocoAte = GetTickCount64() + 600;
+    case Entrada::Abrindo:
+        alfa = std::min(1.f, t / 120.f);
+        if (t >= 120)
+        {
+            entrada = Entrada::Painel;
+            transicao = GetTickCount64();
+        }
+        break;
+    case Entrada::Painel:
+        // o foco foi para outro programa (Alt+Tab, clique nele): fecha
+        // sem puxar o foco de volta
+        if (HWND fg = GetForegroundWindow(); t > 300 && fg && !DoNossoProcesso(fg))
+            Fecha(false);
+        break;
+    case Entrada::Fechando:
+        alfa = std::max(0.f, 1.f - t / 100.f);
+        if (t >= 100)
+            Some();
+        break;
+    case Entrada::Jogo:
+        break;
     }
+}
+
+void Painel::Esconde(bool devolveFoco)
+{
+    if (entrada == Entrada::Abrindo || entrada == Entrada::Painel)
+    {
+        Fecha(devolveFoco);
+        return;
+    }
+    if (entrada == Entrada::Fechando)
+        return;
+    devolveAoFechar = devolveFoco;
+    Some(); // visivel sem foco (ao iniciar): some na hora
 }
 
 void Painel::DefineAutoOculto(bool sim)
@@ -1106,6 +1070,7 @@ static bool DeslizadorAuto(const char* rot, float* v, float medido, float a, flo
 AcoesPainel Painel::Quadro(Config& cfg, const EstadoPainel& e)
 {
     AcoesPainel a;
+    Passo();
     g_capturando = !e.alvo.empty();
     if (g_recriaBandeja)
     {
@@ -1129,22 +1094,6 @@ AcoesPainel Painel::Quadro(Config& cfg, const EstadoPainel& e)
         Esconde(true); // fechar so esconde (Ctrl+Shift+P ou o icone da bandeja volta); sair e no menu da bandeja
         return a;
     }
-    if (vigiaFocoAte)
-    {
-        // ao esconder, o Windows as vezes ativa a area de trabalho/barra logo depois: o foco volta para o jogo
-        if (GetTickCount64() > vigiaFocoAte)
-            vigiaFocoAte = 0;
-        else if (HWND fg = GetForegroundWindow(); jogo && IsWindow(jogo) && fg != jogo)
-        {
-            wchar_t c[64] = {};
-            GetClassNameW(fg, c, 64);
-            if (!wcscmp(c, L"Progman") || !wcscmp(c, L"WorkerW") || !wcscmp(c, L"Shell_TrayWnd") || fg == hwnd)
-            {
-                Foca(jogo);
-                vigiaFocoAte = 0;
-            }
-        }
-    }
     if (IsIconic(hwnd) || !IsWindowVisible(hwnd))
         return a;
     if (g_pendW && g_pendH && (g_pendW != w || g_pendH != h))
@@ -1154,92 +1103,13 @@ AcoesPainel Painel::Quadro(Config& cfg, const EstadoPainel& e)
     ImGui_ImplDX12_NewFrame();
     ImGui_ImplWin32_NewFrame();
     {
-        // aberto sobre o jogo: o mouse vem do gancho (o jogo nao ve) e o cursor e desenhado pelo proprio painel
+        // transicao: aparece/some; fechando, a entrada ja nao e do painel
         ImGuiIO& io = ImGui::GetIO();
-        io.MouseDrawCursor = gancho.Ligado();
-        if (gancho.Ligado())
-        {
-            RECT r{};
-            GetWindowRect(hwnd, &r);
-            gancho.Area(r);
-            POINT cur{};
-            bool esc = false;
-            // mouse de dentro do jogo (captura de buffer): movimento bruto e cliques que o modulo tirou do jogo
-            bool bruto = false;
-            if (mouseJogo)
-            {
-                const LONG dx = InterlockedExchange(reinterpret_cast<volatile LONG*>(&mouseJogo->mouseDx), 0);
-                const LONG dy = InterlockedExchange(reinterpret_cast<volatile LONG*>(&mouseJogo->mouseDy), 0);
-                const LONG roda = InterlockedExchange(reinterpret_cast<volatile LONG*>(&mouseJogo->mouseRoda), 0);
-                if (dx || dy)
-                {
-                    brutoDx += dx, brutoDy += dy;
-                    ultimoBruto = GetTickCount64();
-                    const POINT pb = gancho.MoveBruto(dx, dy);
-                    io.AddMousePosEvent(float(pb.x - r.left), float(pb.y - r.top));
-                }
-                // com o modulo no jogo o cursor anda so pelo movimento bruto (o do Windows somava ~1,3x); se o jogo nao
-                // ler entrada bruta, a reserva abaixo desliga o modulo e o do Windows volta
-                bruto = true;
-                (void)roda; // cliques e roda chegam pelo gancho do Windows (que os segura)
-                // o movimento passa pelo Windows (para o modulo ver a entrada bruta) e leva o cursor de verdade junto:
-                // fora da janela do jogo, o Windows ativava a area de trabalho. Ele volta ao centro do jogo a cada quadro
-                RECT cj{};
-                if (jogo && IsWindow(jogo) && GetClientRect(jogo, &cj))
-                {
-                    POINT c0{(cj.left + cj.right) / 2, (cj.top + cj.bottom) / 2};
-                    ClientToScreen(jogo, &c0);
-                    SetCursorPos(c0.x, c0.y);
-                }
-            }
-            std::vector<EventoMouse> evs = gancho.Coleta(cur, esc);
-            if (mouseJogo && mouseJogo->mouseEventos == eventosAoAbrir)
-            {
-                // o Windows ve o mouse andar e o jogo nao leu nenhum evento bruto: ele usa outra entrada (GameInput?).
-                // Volta ao gancho do Windows segurando o mouse (o jogo nao ve o mouse; o cursor anda pelo do Windows)
-                for (const EventoMouse& m : evs)
-                    movesSemJogo += m.tipo == EventoMouse::Move;
-                if (movesSemJogo > 20)
-                {
-                    Log("painel", "o jogo nao leu o mouse por entrada bruta: o painel segura o mouse pelo Windows");
-                    jogoSemBruta = true;
-                    DefineMouseJogo(nullptr);
-                }
-            }
-            for (const EventoMouse& m : evs)
-            {
-                if (m.tipo == EventoMouse::Move && bruto)
-                    continue; // o jogo manda movimento bruto: o do cursor andaria em dobro
-                if (m.tipo == EventoMouse::Move)
-                    io.AddMousePosEvent(float(m.x - r.left), float(m.y - r.top));
-                else if (m.tipo == EventoMouse::Botao)
-                {
-                    io.AddMouseButtonEvent(m.botao, m.desce);
-                    if (m.desce)
-                        Log("painel", Fmt("clique (botao %d) em %ld,%ld do painel", m.botao, cur.x - r.left, cur.y - r.top));
-                }
-                else
-                    io.AddMouseWheelEvent(m.rodaH, m.roda);
-            }
-            // teclado do campo de texto (o jogo continua em foco): teclas de controle e caracteres
-            for (const EventoTecla& t : gancho.ColetaTeclas())
-            {
-                const ImGuiKey k = TeclaImGui(t.vk);
-                if (k != ImGuiKey_None)
-                    io.AddKeyEvent(k, t.desce);
-                if (t.vk == VK_SHIFT || t.vk == VK_LSHIFT || t.vk == VK_RSHIFT)
-                    io.AddKeyEvent(ImGuiMod_Shift, t.desce);
-                else if (t.vk == VK_CONTROL || t.vk == VK_LCONTROL || t.vk == VK_RCONTROL)
-                    io.AddKeyEvent(ImGuiMod_Ctrl, t.desce);
-                for (int i = 0; i < t.nch; ++i)
-                    io.AddInputCharacterUTF16(t.ch[i]);
-            }
-            if (esc)
-            {
-                Esconde(true);
-                return a;
-            }
-        }
+        ImGui::GetStyle().Alpha = std::max(alfa, 0.02f);
+        if (entrada == Entrada::Fechando)
+            io.ConfigFlags |= ImGuiConfigFlags_NoMouse | ImGuiConfigFlags_NoKeyboard;
+        else
+            io.ConfigFlags &= ~(ImGuiConfigFlags_NoMouse | ImGuiConfigFlags_NoKeyboard);
     }
     ImGui::NewFrame();
     const ImGuiViewport* vp = ImGui::GetMainViewport();
@@ -1272,14 +1142,6 @@ AcoesPainel Painel::Quadro(Config& cfg, const EstadoPainel& e)
         Dica("Esconde o painel e devolve o jogo (Esc; Ctrl+Shift+P mostra de novo)");
         ImGui::SetCursorScreenPos(ImVec2(p.x, p.y + g_tTitulo + 14 * g_e));
         ImGui::Dummy(ImVec2(0, 0));
-        if (gancho.Ligado())
-        {
-            // o jogo continua em foco e o mouse esta no painel: aviso numa linha propria (ao lado das abas ele cobria
-            // o titulo em paineis estreitos)
-            const ImVec2 q = ImGui::GetCursorScreenPos();
-            dl->AddText(g_texto, g_tSecao, q, kVerde, "mouse no painel  ·  Esc devolve o mouse ao jogo");
-            ImGui::Dummy(ImVec2(0, g_tSecao + 4 * g_e));
-        }
         if (e.alvo.empty())
             ImGui::TextColored(ImVec4(1, 0.78f, 0.3f, 1), "Nenhum jogo  ·  Ctrl+Shift+D com o jogo em foco");
         else
@@ -1350,8 +1212,6 @@ AcoesPainel Painel::Quadro(Config& cfg, const EstadoPainel& e)
             const float b2e = (lc - 8 * g_e) / 2;
             if (Botao("Procurar exe", b2e))
             {
-                if (gancho.Ligado())
-                    Esconde(false); // o mouse fica com o painel: a janela de arquivos nao receberia clique
                 AbreDialogoExe();
             }
             Dica("Escolha o executavel do jogo: o overlay liga sozinho quando ele abrir, sem precisar do jogo em foco.");
@@ -1368,19 +1228,6 @@ AcoesPainel Painel::Quadro(Config& cfg, const EstadoPainel& e)
             SecaoPerfil(e, a, lc);
         }
 
-        Secao("CAPTURA");
-        {
-            const char* fontes[] = {"Captura de vídeo"};
-            int f = 0;
-            Segmentos("fonte", fontes, 1, &f, 32 * g_e);
-            cfg.fonte = 0;
-            Dica("Captura de vídeo (WGC): funciona em qualquer jogo.");
-            const char* modosCor[] = {"Auto (monitor)", "SDR (32-bit)", "HDR (FP16)"};
-            cfg.capturaCor = std::clamp(cfg.capturaCor, 0, 2);
-            Segmentos("captCor", modosCor, 3, &cfg.capturaCor, 32 * g_e);
-            Dica("SDR (32-bit) compacta captura, saida e overlay em BGRA8/RGBA8 (~50% menos VRAM/banda). Auto acompanha o monitor.");
-        }
-
         Secao("REDE: PREDEFINIÇÕES");
         // ---- predefinicoes da rede ----
         {
@@ -1395,47 +1242,18 @@ AcoesPainel Painel::Quadro(Config& cfg, const EstadoPainel& e)
                 cfg.temporal.guarda = 16.f;
                 cfg.temporal.exposicao = 1.f;
                 cfg.forca = 1.f;
-                cfg.dnAtivo = false; // a saida da NVIDIA nao tem filtro extra
-                cfg.ponte = -1;
-                cfg.preLuz = cfg.preSombra = cfg.preCor = 0.f;
                 cfg.brancoNits = 0.f;  // branco de papel do Windows: 79 nits num monitor de 240 custava 13 dB em HDR
                 cfg.rede.redeCompleta = true;
-                cfg.rede.passes = 1;
                 cfg.profundidade = 0; // os 71 blocos
                 a.aplicaRede = true; // a rede muda ja, sem religar
                 mc = true;
             }
             Dica("Padroes da NVIDIA (Model A, sem CAS): 45,8 dB em 1080p e 47,4 dB em 4K contra a saida real.");
-            ImGui::SameLine(0, 8 * g_e);
-            if (Botao("Visual Zorah", b2))
-            {
-                // medido na Zorah (fotos on/off da NVIDIA): curva de tom, croma por faixa e detalhe (ferramentas/placar_nvidia.py)
-                cfg.ngx = ParamsNgx{};
-                cfg.ngx.modelo = 2;
-                cfg.ngx.tomLocal = 0.f;
-                cfg.ponte = 3;
-                cfg.preLuz = 0.5f;
-                cfg.preSombra = 0.f;
-                cfg.preLimiar = 0.4f;
-                cfg.preLimiarSombra = 0.2f;
-                cfg.preCor = 0.f;
-                cfg.forca = 1.f;
-                cfg.temporal.composicao = 1;
-                cfg.temporal.cor = 1.f;
-                cfg.temporal.guarda = 2.f;
-                cfg.temporal.exposicao = 1.f;
-                mc = true;
-            }
-            Dica("Imita a foto Zorah do jogo (Model C, ponte Curva do jogo); fica em 24 dB contra a NVIDIA.");
         }
 
         Secao("REDE: EXECUÇÃO");
         {
-            const char* redes[] = {"Grande", "Pequena (rápida)"};
-            int ir = cfg.redePequena ? 1 : 0;
-            if (Segmentos("rede", redes, 2, &ir, 32 * g_e))
-                cfg.redePequena = ir == 1;
-            Dica("Grande (71 blocos): fiel a NVIDIA. Pequena (31): 36 dB contra 47 em 4K. Vale ao religar.");
+            // so a rede grande completa (71 blocos): e a que foi treinada (native-game-tiled-assets); pequena e pulo de blocos sairam
             const int alturas[] = {540, 600, 720, 900, 1080, 1440, 2160};
             const char* nomes[] = {"540p", "600p", "720p", "900p", "1080p", "1440p", "2160p (nativa até 4K)"};
             int ia = 4;
@@ -1446,61 +1264,12 @@ AcoesPainel Painel::Quadro(Config& cfg, const EstadoPainel& e)
             if (ImGui::Combo("##altura", &ia, nomes, 7))
                 cfg.alturaRede = alturas[ia];
             Dica("Menor = mais rapido; 1:1 com a janela (ou ate 2160) e mais fiel. Aplica ao vivo na hora.");
-            ImGui::BeginDisabled(cfg.redePequena);
-            Marca("Rede completa (71 blocos)", &cfg.rede.redeCompleta,
-                  "Desligado pula 3 blocos (42, 43, 46): ~1 ms mais rapido. So na rede grande.");
-            ImGui::EndDisabled();
-            DeslizadorInt("Passes", &cfg.rede.passes, 1, 3, "%d",
-                          "Passes da rede por resposta (1 = normal); mais = mais forte e mais caro. Vale ao religar.", 1.f);
-            if (!e.alvo.empty() && (cfg.redePequena != e.pequenaSessao ||
-                                    cfg.rede.passes != e.passesSessao ||
-                                    cfg.rede.redeCompleta != e.completaSessao))
-            {
-                ImGui::PushTextWrapPos(0.f);
-                ImGui::TextColored(ImVec4(1, 0.78f, 0.3f, 1),
-                                   "Em uso: rede %s, %dp, %d passe(s)%s. As mudanças de rede e passes valem ao "
-                                   "religar (Ctrl+Shift+D duas vezes).",
-                                   e.pequenaSessao ? "pequena" : "grande", e.alturaSessao, e.passesSessao,
-                                   e.completaSessao ? "" : ", sem os blocos 42/43/46");
-                ImGui::PopTextWrapPos();
-                if (Botao("Aplicar agora", lc))
-                    a.aplicaRede = true;
-            }
-            if (cfg.fonte == 1 || cfg.fonte == 2)
-                DeslizadorInt("Limite de FPS do jogo", &cfg.limiteFpsJogo, 0, 240, "%d",
-                              "Da GPU para a rede: o tempo que o jogo deixa de usar fica para ela (a prioridade de GPU nao muda nada nesta placa, medido). "
-                              "Exemplo em 4K: 30 aqui com a rede em 1440p e 1 passe. Sem atraso a mais na entrada. 0 = sem teto.", 0.f);
-            cfg.formatoCor = 0;
             ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kTexto2), "Formato nativo: R16G16B16A16_FLOAT (64 bits, HDR e SDR)");
-            if (!e.historicoAtivo)
-                Marca("Reuso adaptativo do ViT (ao reabrir)", &cfg.reusoVit,
-                      "Blocos ViT reusam o calculo se o quadro muda pouco. So sem o historico da rede. Vale ao reabrir.");
         }
 
-        Secao("REDE: ENTRADA (PONTE HDR)");
-        const char* pontes[] = {"Automatica (SDR direta, HDR SoftKnee)", "Direta", "SoftKnee", "ACES (RRT+ODT, RenoDX)",
-                                "Curva do jogo (luz de cena, SDR)", "Luz direta sem joelho (só captura de buffer)"};
-        int ip = cfg.ponte + 1;
-        ImGui::SetNextItemWidth(lc);
-        if (ImGui::Combo("##ponte", &ip, pontes, 6))
-        {
-            cfg.ponte = ip - 1;
-            mc = true;
-        }
-        Dica("Proxy SDR da rede: 'Curva do jogo' desfaz a filmica; 'Luz direta' so na captura de buffer.");
+        Secao("REDE: ENTRADA");
         Deslizador("Branco (nits)", &cfg.brancoNits, 0.f, 400.f, cfg.brancoNits > 0.f ? "%.0f" : "Windows",
                    "Branco de papel do jogo em HDR (0 = o branco SDR do Windows, o certo para a rede).", 0.f);
-
-        Secao("REDE: ENTRADA (LUZES E SOMBRAS)");
-        mc |= Deslizador("Luzes", &cfg.preLuz, 0.f, 8.f, "%.3f",
-                         "Ganho das areas acima do limiar antes da rede (ideia do Shadow-Light-Scattering.fx).", 0.f);
-        mc |= Deslizador("Sombras", &cfg.preSombra, -2.f, 2.f, "%.3f",
-                         "Acima de 0 escurece as areas abaixo do limiar antes da rede; abaixo de 0 levanta.", 0.f);
-        mc |= Deslizador("Limiar luzes", &cfg.preLimiar, 0.05f, 0.95f, "%.3f", "Luma de tela a partir da qual as luzes sobem.", 0.5f);
-        mc |= Deslizador("Limiar sombras", &cfg.preLimiarSombra, 0.02f, 0.6f, "%.3f",
-                         "Luma de tela abaixo da qual as sombras descem.", 0.2f);
-        mc |= Deslizador("Saturação", &cfg.preCor, -1.f, 2.f, "%.3f",
-                         "Saturacao antes da rede: a rede ve e devolve a cena mais (ou menos) colorida.", 0.f);
 
         // ---- os parametros da NVIDIA ----
         Secao("REDE: AJUSTES DA NVIDIA");
@@ -1532,8 +1301,7 @@ AcoesPainel Painel::Quadro(Config& cfg, const EstadoPainel& e)
             ImGui::EndDisabled();
         }
 
-        // o que esta em uso hoje: o historico da rede (menos rastro e cintilacao, medido) e o movimento que o guia; o fluxo optico so
-        // na captura de video e da API (a de buffer usa os vetores do FSR do jogo); o reuso do ViT so sem o historico
+        // o que esta em uso hoje: o historico da rede (menos rastro e cintilacao, medido)
         Secao("REDE: HISTÓRICO E MOVIMENTO");
         {
             const char* modosHist[] = {"Automático (medido: histórico)", "Desligado", "Histórico", "Baixa frequência", "Realce"};
@@ -1555,17 +1323,8 @@ AcoesPainel Painel::Quadro(Config& cfg, const EstadoPainel& e)
             }
         }
 
-        if (cfg.fonte == 1)
-            ImGui::TextDisabled("Movimento: os vetores do FSR do proprio jogo (captura de buffer).");
-        else
-            cfg.movimento = false;
-
         Secao("REDE: COMPOSIÇÃO");
         {
-            const char* luzes[] = {"Linear", "Logarítmica", "Mista"};
-            Segmentos("luz", luzes, 3, &cfg.temporal.luz, 30 * g_e);
-            Dica("Como a luz da rede chega a tela e ao jogo. Mista (padrao): na tela como a logaritmica; no jogo "
-                 "clarear soma (a logaritmica vira grao na borda do cabelo).");
         }
         const char* comps[] = {"Crua (resposta - proxy)", "Referencia NVIDIA/RenoDX"};
         ImGui::TextUnformatted("Modo de composição");
@@ -1598,11 +1357,10 @@ AcoesPainel Painel::Quadro(Config& cfg, const EstadoPainel& e)
 
         Secao("EXIBIÇÃO");
         {
-            const char* modos[] = {"Rede", "Original", "Comparação (lado a lado)", "Só a edição da rede", "Movimento simulado",
-                                   "Saída crua da rede (sem movimento)"};
+            const char* modos[] = {"Rede", "Original", "Comparação (lado a lado)", "Só a edição da rede"};
             ImGui::SetNextItemWidth(lc);
-            ImGui::Combo("##modo", &cfg.modo, modos, 6);
-            Dica("Ctrl+Shift+N troca o modo. Saida crua: resposta da rede sem composicao; defeito aqui e dela.");
+            ImGui::Combo("##modo", &cfg.modo, modos, 4);
+            Dica("Ctrl+Shift+N troca o modo.");
             if (cfg.modo == 2)
                 Deslizador("Divisão", &cfg.divisao, 0.f, 1.f, "%.2f", nullptr, 0.5f);
         }
@@ -1630,11 +1388,10 @@ AcoesPainel Painel::Quadro(Config& cfg, const EstadoPainel& e)
     ImGui::EndChild();
     if (mc)
         a.zeraHistorico = true;
+    a.mexeu = mc || ImGui::IsAnyItemActive() || ImGui::IsMouseReleased(0);
     ImGui::PopFont();
     ImGui::End();
     ImGui::Render();
-    // um campo de texto ativo com o painel sobre o jogo: as teclas passam a vir pelo gancho (o jogo nao as ve)
-    gancho.CapturaTeclado(gancho.Ligado() && ImGui::GetIO().WantTextInput);
 
     const UINT i = sc->GetCurrentBackBufferIndex();
     Ck(al->Reset(), "al(painel) reset");

@@ -53,9 +53,73 @@
   - Primeiros quadrantes (`[:256, :256]` e `[256:512, :256]`): **`corr = 0.999999998`**.
   - Tensor completo (`1024x960`): `a mean/std = -0.1000 / 0.6793` vs `out0 mean/std = -0.0474 / 0.4481` — indicando divergência no `pcg_noise` ou `spatial_pad` na segunda metade horizontal (`x >= 256` ou `y >= 512`).
 
+### 2.4 Erro de Arquitetura que Causou Lentidão (Crítico para INT4 e FP8)
+Embora a conta matricial quantizada seja rápida (`C512E` levou apenas **`5,81 ms`** em `1080p`), o conjunto ficou lento (`228 ms` em `1080p`) por **3 falhas arquiteturais que também derrubam o desempenho do `FP8` se repetidas**:
+1. **Ativações intermediárias em `FP32` (4 bytes) na VRAM:** Gravar e ler `dF32`, `dPing`, `dPong`, `dFeat`, `dAv`, `dSkips` e `dSkip0` em `FP32` multiplica por **4×** (vs `FP8`) ou **2×** (vs `FP16`) o tráfego de memória. Nos blocos de alta resolução (`block0`, `1..4`, `66..69`, `post70`), isso consome `~162 ms` só de banda de VRAM em `1080p`. **Regra obrigatória no `FP8`:** nenhuma ativação entre camadas pode trafegar em `FP32`; tudo deve permanecer em `FP8` (`1 byte`) ou `FP16` (`2 bytes`).
+2. **Falta de fusão de kernels (`~950` dispatches por quadro):** Separar `Spatial -> Quantiza -> GEMM -> Res -> Norm` gera leituras/escritas extras na VRAM e overhead alto de lançamento no driver Windows/WDDM. **Regra obrigatória no `FP8`:** fundir `Quantiza/Ativação` na saída do GEMM e `Res/Spatial` (`act_poly_fp8`, `res_hrtz_fp8`, `qkv_rmsnorm_fp8`).
+3. **Atenção ViT sem `WMMA` (`17,45 ms` em `1080p`):** Loop escalar `FP32` na atenção global do ViT vira gargalo; precisa usar hardware matricial `WMMA` (`FP16`/`FP8`) como no `swin_attn_8x8_wmma`.
+
 ---
 
+## 2.5 Sessão 06/12 (noite) — paridade contra o runtime de PRODUÇÃO (não mais o hip_int4)
+
+**Oráculo da rede crua (feito, funciona):**
+- `main.cpp`: `--dump` grava `resposta_rede.bin` (RGBA16F) também no modo imagem.
+- Com `DLSS5_CODEC_SRGB=1`, o codec passa a entrada direto (`saturate`) e a resposta é a saída da rede.
+  - Config: `modelo:1, tomLocal:1, estruturaLocal:1, mascara:false`.
+  - Entrada 1920x1080 → processamento 1920x1152 (linhas espelhadas `2*1080-2-y`).
+- Resultado: o runtime muda pouco a entrada (PSNR 31 dB entrada→resposta).
+- Sem o `SRGB_IO`, a resposta passa pelo codec HDR: linear/papel branco → ombro 0,75 → sRGB, e o caminho inverso na saída. Não serve de oráculo da rede.
+
+**Correções no modelo PyTorch (`ferramentas/treina_fp8_rocm.py`), conferidas na referência numpy oficial (`runtime/lmxxf/fonte/Development/native_*_reference.py`):**
+1. FP8 E4M3 simulado (`fq`, straight-through) nos mesmos pontos do runtime: entradas das matrizes, pesos, q/k/v, probabilidades e saída de bloco.
+   - Sem isso, as ativações passam de 7.000 no quadro cheio; o runtime satura em ±448.
+   - Só afeta o treino: o jogo continua no FP8 nativo, sem custo extra.
+2. ViT: q normalizado × **5,65625** × escala (`native_vit_qkv_reference.py`). Faltava no PyTorch.
+3. Permutação `ch` do ViT (herdada do hip_int4) desligada por padrão (`VIT_CH=0`), porque os pesos estão em ordem lógica. Medido: sozinha não muda a paridade.
+4. Exportador:
+   - pula o block39;
+   - grava em `bin/runtime/native-game-tiled-assets-treinado` (cópia inteira do `-orig` mais os arquivos treinados), nunca no lugar.
+   - **Ida e volta sem treino: 200 arquivos, 0 bytes diferentes.**
+
+**Conferido igual ao runtime:**
+- formato dos pesos `.f32/.f16` (matrizes [saída, entrada]; empacotamento WMMA feito na carga);
+- ordem de shift do encoder e do decoder (`Shift()` em `hip_reference_network.h`) e post70 com shift 3;
+- pooling médio 2x2;
+- exp aproximado ≈ exp(s) com corte ±6 (Swin) e ±3 (ViT);
+- entrada do bloco 0 (`preblock_mix_reference.py`) e fórmula do post70 (`acc*0.25 + rgb`);
+- atenção do ViT global (não por grupos).
+
+**AINDA DIVERGE:** PyTorch vs rede crua no quadro 1920x1152 dá `corr 0,29`, PSNR 7,9 dB.
+- No recorte 512x512 o PyTorch fica estável.
+- Com o recorte repetido até 1920x1152, o decoder (blocos 65–69) chega a 512.
+- Causa não encontrada. **Por isso o treino NÃO foi rodado:** treinar uma função diferente da do runtime estraga os pesos exportados.
+- Diferença conhecida ainda não aplicada no PyTorch: `mh_pool` zera o que fica fora da região válida (1080 de 1152 linhas) nos poolings. Isso só afeta a borda de baixo.
+
+**Dump por estágio do runtime (tentado, não funcionou):**
+- `DLSS5_HIP_STAGE_DIR` foi ligado em `LmxxfProductionOptions.h` e `native_hip_network.h` (só com a variável; não muda nada sem ela).
+- DLL de diagnóstico: `runtime/lmxxf/fonte/build_msvc/LmxxfNrRuntime_diag.dll`, compilada direto com `cl`. **Não usar `compilar.ps1`: ele dá `reset --hard` na fonte se o hash do patch mudar.**
+- Rodou com `DLSS5_HIP_SWIN_RUN=0` e não gravou nada: o caminho do quadro não chega ao `Stage()` com o `dump_dir`. A `lmxxf_upstream.dll` de produção foi restaurada (hash conferido).
+
+## 2.6 Resultado do treino (06/12, fim)
+- O runtime recusa matriz que não seja FP8 E4M3 exato ("matrix weight not exact finite FP8") e envenena a sessão. Agora o exportador grava as matrizes já quantizadas em FP8.
+- Treino: 5 rodadas × 100 passos, ±10% por rodada, em recortes de 384 px. Checkpoints em `bin/runtime/treino_ckpt/rodadaN.pt`.
+- Pesos finais: `bin/runtime/native-game-tiled-assets-treinado`.
+- Medição no runtime real (`ferramentas/avalia_runtime.py`, codec normal, PSNR contra a captura ON da NVIDIA):
+
+| Par | Pesos | Imagem inteira | Olho | Testa | Cabelo |
+|---|---|---|---|---|---|
+| 2x | original | 21,91 | 19,86 | 20,57 | 22,13 |
+| 2x | treinado | **28,00** | 34,2 | 34,3 | 30,9 |
+| 2xb | original | 22,95 | 21,76 | 24,64 | 26,49 |
+| 2xb | treinado | **29,34** | 34,5 | 36,1 | 34,6 |
+
+- Tempo: 10,9 ms por quadro em 1080p (meta ≤ 18 ms).
+- Ressalva: treino e medição usam os mesmos 2 pares, os únicos que existem. Ainda falta ver em jogo se generaliza.
+- Ativar: copiar os `.f32`/`.f16` de `-treinado` sobre `native-game-tiled-assets`. Voltar: copiar os do `-orig`.
+
 ## 3. Próximos Passos Recomendados
+0. **Achar um oráculo por estágio.** Seguir no código onde o quadro do runtime passa (`RunGraph` / `EnqueueRaw` / bridge) e por que o `Stage()` não grava. Depois comparar bloco a bloco: block0, ds4/8/14/22, head, block38, up39…post70. Corrigir o primeiro estágio com corr < 0,999 e repetir.
 1. Finalizar o alinhamento `PT vs HIP_FP32` na segunda metade do `block0` em `treina_fp8_rocm.py` (atingir `corr > 0.999` em `960x1024` completo).
 2. Executar o treino por gradiente exato em `D:\AI_Claude\venv_pytorch_rocm` (`5 rodadas x 10%`), exportando os pesos finais para `bin/runtime/native-game-tiled-assets` (`FP8` / `LmxxfNrRuntime.dll`).
 3. Validar visualmente com zooms reais (`Olho`, `Testa/Pele`, `Cabelo`) e validar latência `<= 18 ms` no runtime `FP8` / `DLSS5Overlay.exe`.

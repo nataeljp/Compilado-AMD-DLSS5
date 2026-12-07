@@ -91,9 +91,7 @@ void Config::Carrega(const std::wstring& arquivo)
     F("protecao", temporal.guarda);
     F("exposicao", temporal.exposicao);
     I("luz", temporal.luz);
-    I("passes", rede.passes);
-    rede.passes = std::clamp(rede.passes, 1, 3);
-    B("redeCompleta", rede.redeCompleta);
+    rede.redeCompleta = true; // os 71 blocos sempre (o treino usou todos; pular 42/43/46 saiu do painel)
     I("alturaRede", alturaRede);
     {
         // so as alturas do painel: outra o painel mostrava 1080p e a rede rodava nela
@@ -104,73 +102,19 @@ void Config::Carrega(const std::wstring& arquivo)
                 melhor = a;
         alturaRede = melhor;
     }
-    I("fonte", fonte);
-    I("capturaCor", capturaCor);
-    capturaCor = std::clamp(capturaCor, 0, 2);
-    B("sincronizaRedeLenta", sincronizaRedeLenta);
-    B("antesDoFsr", antesDoFsr);
-    B("antesDoFsrEspera", antesDoFsrEspera);
-    I("limiteFpsJogo", limiteFpsJogo);
-    limiteFpsJogo = limiteFpsJogo < 0 ? 0 : limiteFpsJogo > 240 ? 240 : limiteFpsJogo;
-    F("dnCas", dnCas);
-    I("dnVista", dnVista); // so para os testes: o painel nao grava
-    B("redePequena", redePequena);
+    redePequena = false; // so a rede grande de 71 blocos (a treinada); configs antigas com a pequena ou o pulo de blocos voltam a ela
     F("forca", forca);
-    F("dnRegenForca", dnRegenForca);
-    F("dnRegenAmplitude", dnRegenAmplitude);
-    B("dnRegenProf", dnRegenProf);
-    F("dnRegenNormais", dnRegenParam[0]);
-    F("dnRegenEstabilidade", dnRegenParam[1]);
-    F("dnRegenRadiancia", dnRegenParam[2]);
-    F("dnRegenRecorte", dnRegenParam[3]);
-    F("dnRegenGaussiana", dnRegenParam[4]);
-    F("dnRegenOclusao", dnRegenParam[5]);
-    I("dnAutoVersao", dnAutoVersao);
-    if (dnAutoVersao < 1) // 2026-11-08: os ajustes do denoise passaram a ser automaticos por padrao; o gravado antes volta ao automatico uma vez
-    {
-        dnRegenForca = dnRegenAmplitude = dnCas = -1.f;
-        for (float& p : dnRegenParam)
-            p = -1.f;
-        dnAutoVersao = 1;
-    }
-    // negativo = automatico; o manual fica nas faixas do sample da AMD (acima de 1 a amplitude inverte o albedo)
-    auto faixa = [](float& v, float a, float b) { v = v < 0.f ? -1.f : std::clamp(v, a, b); };
-    faixa(dnRegenForca, 0.f, 1.f);
-    faixa(dnRegenAmplitude, 0.f, 1.f);
-    faixa(dnCas, 0.f, 1.f);
-    faixa(dnRegenParam[0], 0.f, 1.f);
-    faixa(dnRegenParam[1], 0.f, 1.f);
-    faixa(dnRegenParam[2], 0.f, 65504.f);
-    faixa(dnRegenParam[3], 0.f, 100.f);
-    faixa(dnRegenParam[4], 0.f, 1.f);
-    faixa(dnRegenParam[5], 0.01f, 0.05f);
-    I("formatoCor", formatoCor);
-    formatoCor = formatoCor < 0 || formatoCor > 4 ? 0 : formatoCor;
-    B("dnAtivo", dnAtivo);
-    I("ponte", ponte);
-    ponte = std::clamp(ponte, -1, 4); // -1 = automatica; fora disso a luz direta passava na captura de video
+
     F("brancoNits", brancoNits);
-    F("preLuz", preLuz);
-    F("preSombra", preSombra);
-    F("preLimiar", preLimiar);
-    F("preLimiarSombra", preLimiarSombra);
-    F("preCor", preCor);
     for (int i = 0; i < 6; ++i)
     {
         F((std::string("matiz") + kNomesMatiz[i] + "Sat").c_str(), matiz.sat[i]);
         F((std::string("matiz") + kNomesMatiz[i] + "Luz").c_str(), matiz.luz[i]);
     }
     I("modo", modo);
-    B("movimento", movimento);
-    B("reusoVit", reusoVit);
+    modo = std::clamp(modo, 0, 3); // 4 (movimento) e 5 (saida crua) sairam
     I("temporalRede", temporalRede);
     temporalRede = std::clamp(temporalRede, -1, 3);
-    if (dnAutoVersao < 2) // 2026-11-08: o historico tambem passou a automatico; o 1 gravado (o padrao antigo) vira automatico uma vez
-    {
-        if (temporalRede == 1)
-            temporalRede = -1;
-        dnAutoVersao = 2;
-    }
     I("profundidade", profundidade);
     B("profundidadeAuto", profundidadeAuto);
     I("profundidadeMax", profundidadeMax);
@@ -198,45 +142,17 @@ std::string Config::Texto() const
     f << "  \"protecao\": " << temporal.guarda << ",\n";
     f << "  \"exposicao\": " << temporal.exposicao << ",\n";
     f << "  \"luz\": " << temporal.luz << ",\n";
-    f << "  \"passes\": " << rede.passes << ",\n";
     f << "  \"redeCompleta\": " << b(rede.redeCompleta) << ",\n";
     f << "  \"alturaRede\": " << alturaRede << ",\n";
-    f << "  \"fonte\": " << fonte << ",\n";
-    f << "  \"capturaCor\": " << capturaCor << ",\n";
-    f << "  \"sincronizaRedeLenta\": " << b(sincronizaRedeLenta) << ",\n";
-    f << "  \"antesDoFsr\": " << b(antesDoFsr) << ",\n";
-    f << "  \"antesDoFsrEspera\": " << b(antesDoFsrEspera) << ",\n";
-    f << "  \"limiteFpsJogo\": " << limiteFpsJogo << ",\n";
-    f << "  \"dnCas\": " << dnCas << ",\n";
     f << "  \"redePequena\": " << b(redePequena) << ",\n";
     f << "  \"forca\": " << forca << ",\n";
-    f << "  \"formatoCor\": " << formatoCor << ",\n";
-    f << "  \"dnAtivo\": " << b(dnAtivo) << ",\n";
-    f << "  \"dnAutoVersao\": " << dnAutoVersao << ",\n";
-    f << "  \"dnRegenForca\": " << dnRegenForca << ",\n";
-    f << "  \"dnRegenAmplitude\": " << dnRegenAmplitude << ",\n";
-    f << "  \"dnRegenProf\": " << b(dnRegenProf) << ",\n";
-    f << "  \"dnRegenNormais\": " << dnRegenParam[0] << ",\n";
-    f << "  \"dnRegenEstabilidade\": " << dnRegenParam[1] << ",\n";
-    f << "  \"dnRegenRadiancia\": " << dnRegenParam[2] << ",\n";
-    f << "  \"dnRegenRecorte\": " << dnRegenParam[3] << ",\n";
-    f << "  \"dnRegenGaussiana\": " << dnRegenParam[4] << ",\n";
-    f << "  \"dnRegenOclusao\": " << dnRegenParam[5] << ",\n";
-    f << "  \"ponte\": " << ponte << ",\n";
     f << "  \"brancoNits\": " << brancoNits << ",\n";
-    f << "  \"preLuz\": " << preLuz << ",\n";
-    f << "  \"preSombra\": " << preSombra << ",\n";
-    f << "  \"preLimiar\": " << preLimiar << ",\n";
-    f << "  \"preLimiarSombra\": " << preLimiarSombra << ",\n";
-    f << "  \"preCor\": " << preCor << ",\n";
     for (int i = 0; i < 6; ++i)
     {
         f << "  \"matiz" << kNomesMatiz[i] << "Sat\": " << matiz.sat[i] << ",\n";
         f << "  \"matiz" << kNomesMatiz[i] << "Luz\": " << matiz.luz[i] << ",\n";
     }
     f << "  \"modo\": " << modo << ",\n";
-    f << "  \"movimento\": " << b(movimento) << ",\n";
-    f << "  \"reusoVit\": " << b(reusoVit) << ",\n";
     f << "  \"temporalRede\": " << temporalRede << ",\n";
     f << "  \"profundidade\": " << profundidade << ",\n";
     f << "  \"profundidadeAuto\": " << b(profundidadeAuto) << ",\n";

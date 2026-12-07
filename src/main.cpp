@@ -1,6 +1,5 @@
 // DLSS5 Overlay: captura a janela do jogo (Windows Graphics Capture), roda a rede DLSS 5 (lmxxf, MIT) sobre a imagem e
-// mostra o resultado num overlay por cima da janela. Nada e injetado no jogo. Opcional (Modo de Rede = captura de
-// buffer): a DLSS5Buffer.dll no jogo aberto entrega cor sem HUD, profundidade e movimento do upscaler dele (FSR).
+// mostra o resultado num overlay por cima da janela. Nada e injetado no jogo.
 //
 // Atalhos:  Ctrl+Shift+D  liga/desliga no jogo em primeiro plano
 //           Ctrl+Shift+N  modo: rede -> original -> comparacao -> so a edicao
@@ -14,11 +13,7 @@
 #include "Abertura.h"
 #include "Captura.h"
 #include "Config.h"
-#include "FonteApi.h"
-#include "RayRegen.h"
-#include "FonteBuffer.h"
 #include "Fluxo.h"
-#include "Injecao.h"
 #include "Temporal.h"
 #include "Overlay.h"
 #include "Painel.h"
@@ -97,11 +92,13 @@ struct App
     ParamsRede ParamsDaRede() const
     {
         ParamsRede p = cfg.Rede();
-        p.passes = sessao.passes;
         p.redeCompleta = sessao.redeCompleta;
         return p;
     }
     Captura cap;
+    Captura::Quadro ultimoQ;              // o ultimo quadro da captura de video, para reprocessar com a tela parada
+    ComPtr<ID3D12Resource> ultimoTex;
+    ULONGLONG reprocessaAte = 0;
     Overlay ov;
     Painel painel;
     bool comPainel = true;
@@ -109,93 +106,15 @@ struct App
     std::chrono::steady_clock::time_point marcaFps = std::chrono::steady_clock::now();
     UINT64 quadrosMarca = 0;
     Config cfg;
-    Passe pInteiro, pReduz, pCompoe, pExporta, pGuias;
-    // ---- captura de buffer (Modo de Rede): a DLSS5Buffer.dll no jogo aberto entrega cor sem HUD, movimento e
-    // profundidade do upscaler dele; a edicao volta para o jogo, que a soma no quadro seguinte ----
-    FonteBuffer fb;
-    bool buffer = false;        // ligado pela captura de buffer (sem WGC e sem a janela do overlay)
-    bool redeLenta = false;     // a rede passou do prazo do jogo: ele so espera se o painel pedir
-    HWND alvoBuffer = nullptr;  // o jogo, nas duas capturas com a DLL
-    FonteApi fa;
-    bool captApi = false;       // ligado pela captura da API (DLL no Present; o resto como a captura de video)
-    uint64_t quadroApi = 0;     // o quadro em uso, ate a GPU terminar de le-lo
-    ULONGLONG apiDesde = 0;
+    Passe pInteiro, pReduz, pCompoe, pGuias;
     ULONGLONG proxCheckHdr = 0;
-    int capCorAplicada = 0;
     bool capFp16Negado = false;
-    UINT ultEspacoApi = 0;
-    std::string estadoBuffer;   // linha de estado no painel
-    std::string avisoPastaJogo; // o que saiu da pasta do jogo (a DLL antiga da geracao de quadros)
-    DWORD pidBuffer = 0;                       // processo do jogo conectado pela captura de buffer
-    DWORD pidRecusado = 0;                     // desligado pelo usuario: nao reconecta sozinho nesse processo
-    std::wstring exeJogo;                      // caminho completo do executavel do jogo conectado
-    std::wstring Dll() const { return pasta + L"\\captura\\DLSS5Buffer.dll"; }
-    int fonteLigada = 0;        // a fonte com que ligou (trocar no painel religa)
-    uint64_t quadroJogo = 0;    // numero do quadro do jogo em processamento (gravacao: alinha com o jogo)
+    DWORD pidRecusado = 0;      // desligado pelo usuario: nao reconecta sozinho nesse processo
     int gravaEm = 0;            // --grava-em N: comeca a gravar no quadro N (testes)
-    bool invertidaUsada = true; // Z invertido em uso (do jogo, ou medido quando ele nao diz)
-    bool Ligado() const { return cap.Ativa() || buffer || captApi; }
-    HWND Alvo() const { return buffer || captApi ? alvoBuffer : cap.Alvo(); }
+    bool Ligado() const { return cap.Ativa(); }
+    HWND Alvo() const { return cap.Alvo(); }
     bool fedAntValido = false; // fedAnt tem o quadro anterior (sem copia, nao tem)
     Tex inteiro, orig, fed, saida, fedAnt, saidaAnt; // orig: quadro no tamanho da rede; fed: o proxy dele
-    // ---- denoise: CAS na imagem final e visao de depuracao, para ajustar o filtro vendo o que ele faz ----
-    Passe pCas, pDnVista;
-    RayRegen rayRegen;
-    float fovYJogo = 0; // o que o jogo passa ao FSR (captura de buffer)
-    Tex saidaCas;
-    Tex* dnBruta = nullptr; // a edicao deste quadro antes do denoise
-    void CasNaSaida(ID3D12GraphicsCommandList* c)
-    {
-        const D3D12_RESOURCE_STATES SRV =
-            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-        if (saidaCas.w != saida.w || saidaCas.h != saida.h || saidaCas.fmt != saida.fmt)
-            saidaCas.Cria(gpu.dev.Get(), saida.w, saida.h, saida.fmt, L"CAS do denoise");
-        saida.Para(c, SRV);
-        saidaCas.Para(c, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        struct
-        {
-            UINT w, h, hdr;
-            float nitidez;
-        } k{saida.w, saida.h, hdr ? 1u : 0u, std::clamp(CasEfetivo(), 0.f, 1.f)};
-        pCas.Roda(c, desc, gpu.dev.Get(), {{saida.r.Get(), saida.fmt}}, {{saidaCas.r.Get(), saidaCas.fmt}}, &k, (saida.w + 7) / 8, (saida.h + 7) / 8);
-        // o resultado vira a saida: as duas tem o mesmo tamanho, formato e flags (Cria), e quem le a saida pega o recurso a cada quadro
-        std::swap(saida.r, saidaCas.r);
-        std::swap(saida.estado, saidaCas.estado);
-    }
-    // a visao de depuracao do SDK no lugar da imagem
-    void VistaDenoise(ID3D12GraphicsCommandList* c)
-    {
-        const D3D12_RESOURCE_STATES SRV =
-            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-        Tex& d = rayRegen.depura;
-        if (!d.r || d.w != saida.w || d.h != saida.h)
-            return;
-        if (saidaCas.w != saida.w || saidaCas.h != saida.h || saidaCas.fmt != saida.fmt)
-            saidaCas.Cria(gpu.dev.Get(), saida.w, saida.h, saida.fmt, L"CAS do denoise");
-        d.Para(c, SRV);
-        saidaCas.Para(c, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        struct
-        {
-            UINT w, h, hdr;
-            float escala;
-        } k{saida.w, saida.h, hdr ? 1u : 0u, escalaUsada};
-        pDnVista.Roda(c, desc, gpu.dev.Get(), {{d.r.Get(), d.fmt}}, {{saidaCas.r.Get(), saidaCas.fmt}}, &k, (saida.w + 7) / 8, (saida.h + 7) / 8);
-        // o resultado vira a saida: as duas tem o mesmo tamanho, formato e flags (Cria), e quem le a saida pega o recurso a cada quadro
-        std::swap(saida.r, saidaCas.r);
-        std::swap(saida.estado, saidaCas.estado);
-    }
-    // ---- a GPU para a rede: o teto de FPS do jogo. A prioridade nao adianta: D3DKMTSetProcessSchedulingPriorityClass (alta e tempo
-    // real, aceitas) e hipStreamCreateWithPriority deram os mesmos 10,3 fps de rede com a GPU cheia; o teto em 30 deu 17,4 ----
-    LimiteJogo limiteJogo;
-    void AplicaTetoDoJogo()
-    {
-        DWORD pid = 0;
-        if (buffer)
-            pid = pidBuffer;
-        else if (captApi)
-            GetWindowThreadProcessId(alvoBuffer, &pid);
-        limiteJogo.Define(pid, UINT(cfg.limiteFpsJogo));
-    }
     std::wstring dumpPasta;
     std::wstring pastaRuntime; // --runtime: outra pasta do runtime (testes)
     std::vector<uint32_t> pulaTeste; // --pula 1,2,3: blocos pulados fixos (medicao de custo por bloco)
@@ -203,19 +122,11 @@ struct App
     int alternaAltura = 0; // --alterna 720: modo imagem troca a altura da rede a cada 4 quadros e registra cada quadro
     int trocaRedeNoQuadro = -1; // --troca-rede N: modo imagem troca grande <-> pequena no quadro N (teste da troca ao vivo)
     bool redePequenaAtiva = false;
-    bool vitAdaptativo = false; // reuso adaptativo do ViT ligado no ambiente do runtime (so muda ao reabrir o programa)
     int temporalSessao = 0;     // DLSS5_TEMPORAL_MODE passado ao runtime ao abrir (so muda ao reabrir o programa)
     // historico da propria rede com as guias (modo 1 e um runtime com LmxxfNrSetHistoryGuides)
     bool HistoricoRede() const { return temporalSessao == 1 && rede.TemGuias(); }
-    // quem usa o movimento: o historico da propria rede, a exibicao "Movimento", a gravacao, o dump e a profundidade
-    // automatica
-    bool PrecisaMovimento() const
-    {
-        return HistoricoRede() || cfg.modo == 4 || gravando > 0 || gravaEm > 0 || !dumpPasta.empty() ||
-               cfg.profundidadeAuto || cfg.dnAtivo;
-    }
     std::wstring PastaRede() const { return pastaRuntime.empty() ? pasta + L"\\runtime" : pastaRuntime; }
-    // A rede da sessao: tamanho, rede grande ou pequena, passes e rede completa valem do Liga ate o proximo Liga; mudar
+    // A rede da sessao: tamanho, rede grande ou pequena e rede completa valem do Liga ate o proximo Liga; mudar
     // no painel vale ao religar. Durante o jogo nada disso muda: cada tamanho novo de rede prende buffers que o driver
     // HIP da AMD nunca devolve (hip_d3d12_bridge.h do lmxxf, 44 bytes por pixel da rede, ate o overlay fechar), e
     // trocar de rede recarrega os pesos com a GPU parada (travada de segundos).
@@ -223,15 +134,11 @@ struct App
     {
         int alturaRede = 1080;
         bool redePequena = false;
-        int passes = 1;
         bool redeCompleta = true;
     } sessao;
-    // com o historico da propria rede os passes tambem valem: no caminho do runtime em uso (LmxxfNrSetPasses -> a rede HIP)
-    // so o ultimo passe recebe o historico e da a decisao dele (hip_reference_network.h, MultiPassRest); o limite de 1
-    // passe e do consumidor experimental (native_fast_history_policy.h), que este runtime nao usa
     Sessao SessaoDoConfig() const
     {
-        return {cfg.alturaRede, cfg.redePequena, cfg.rede.passes, cfg.rede.redeCompleta};
+        return {cfg.alturaRede, cfg.redePequena, cfg.rede.redeCompleta};
     }
     // ao ligar: os valores do painel (e do perfil do jogo) passam a valer; a rede e recriada so se a escolha grande /
     // pequena mudou ou se ela tinha sido desligada (emergencia de memoria)
@@ -241,8 +148,8 @@ struct App
         if (!redeOk || sessao.redePequena != redePequenaAtiva)
             TrocaRede();
         emergenciaMemoria.clear();
-        Log("rede", Fmt("sessao: rede %s, altura %d, passes %d, rede completa %d", sessao.redePequena ? "pequena" : "grande",
-                        sessao.alturaRede, sessao.passes, sessao.redeCompleta ? 1 : 0));
+        Log("rede", Fmt("sessao: rede %s, altura %d, rede completa %d", sessao.redePequena ? "pequena" : "grande",
+                        sessao.alturaRede, sessao.redeCompleta ? 1 : 0));
     }
     // troca grande <-> pequena (so ao ligar): a rede e recriada (o historico recomeca)
     void TrocaRede()
@@ -299,57 +206,10 @@ struct App
         }
         const std::string prepara = std::string(hlsl::Comum) + hlsl::Prepara;
         const std::string compoe = std::string(hlsl::Comum) + hlsl::Compoe;
-        pInteiro.Cria(gpu.dev.Get(), prepara.c_str(), "CSInteiro", 1, 2, 16, "inteiro");
-        pReduz.Cria(gpu.dev.Get(), prepara.c_str(), "CSReduz", 1, 2, 16, "reduz");
-        pCompoe.Cria(gpu.dev.Get(), compoe.c_str(), "CSCompoe", 7, 1, 40, "compoe");
-        pExporta.Cria(gpu.dev.Get(), (std::string(hlsl::Comum) + hlsl::Exporta).c_str(), "CSExporta", 3, 2, 12,
-                      "edicao para o jogo");
-        pGuias.Cria(gpu.dev.Get(), hlsl::Guias, "CSGuias", 2, 2, 8, "guias do historico da rede");
-        rayRegen.Cria(gpu.dev.Get());
-        // AMD FidelityFX CAS (MIT): nitidez que recua onde o contraste ja e alto. Em HDR, no espaco comprimido: a conta supoe 0..1
-        pCas.Cria(gpu.dev.Get(), R"(
-cbuffer C : register(b0) { uint w; uint h; uint hdr; float nitidez; };
-Texture2D<float4> src : register(t0);
-RWTexture2D<float4> dst : register(u0);
-float3 L(int2 p)
-{
-    const float3 c = max(src.Load(int3(clamp(p, int2(0, 0), int2(w, h) - 1), 0)).rgb, 0.0);
-    return hdr ? c / (1.0 + c) : saturate(c);
-}
-[numthreads(8, 8, 1)] void CSCas(int2 p : SV_DispatchThreadID)
-{
-    if (p.x >= int(w) || p.y >= int(h)) return;
-    const float3 a = L(p + int2(-1, -1)), b = L(p + int2(0, -1)), c = L(p + int2(1, -1));
-    const float3 d = L(p + int2(-1, 0)), e = L(p), f = L(p + int2(1, 0));
-    const float3 g = L(p + int2(-1, 1)), h2 = L(p + int2(0, 1)), i = L(p + int2(1, 1));
-    float3 mn = min(min(min(d, e), min(f, b)), h2);
-    const float3 mn2 = min(mn, min(min(a, c), min(g, i)));
-    mn += mn2;
-    float3 mx = max(max(max(d, e), max(f, b)), h2);
-    const float3 mx2 = max(mx, max(max(a, c), max(g, i)));
-    mx += mx2;
-    const float3 amp = sqrt(saturate(min(mn, 2.0 - mx) / max(mx, 1e-5)));
-    const float3 w8 = amp * (-1.0 / lerp(8.0, 5.0, nitidez));
-    float3 r = saturate((b * w8 + d * w8 + f * w8 + h2 * w8 + e) / (1.0 + 4.0 * w8));
-    if (hdr)
-        r = r / max(1.0 - r, 1e-4);
-    dst[p] = float4(r, src.Load(int3(p, 0)).a);
-}
-)",
-                  "CSCas", 1, 1, 4, "CAS do denoise");
-        pDnVista.Cria(gpu.dev.Get(), R"(
-cbuffer C : register(b0) { uint w; uint h; uint hdr; float escala; };
-Texture2D<float4> depura : register(t0);
-RWTexture2D<float4> saida : register(u0);
-[numthreads(8, 8, 1)] void CSVista(uint2 p : SV_DispatchThreadID)
-{
-    if (p.x >= w || p.y >= h) return;
-    const float4 v = depura.Load(int3(p, 0));
-    const float3 c = v.a > 0.0 ? saturate(v.rgb) : float3(0.0, 0.0, 0.0);
-    saida[p] = float4(hdr ? pow(c, 2.2) * escala : c, 1.0);
-}
-)",
-                      "CSVista", 1, 1, 4, "visao de depuracao do denoise");
+        pInteiro.Cria(gpu.dev.Get(), prepara.c_str(), "CSInteiro", 1, 2, 11, "inteiro");
+        pReduz.Cria(gpu.dev.Get(), prepara.c_str(), "CSReduz", 1, 2, 11, "reduz");
+        pCompoe.Cria(gpu.dev.Get(), compoe.c_str(), "CSCompoe", 4, 1, 31, "compoe");
+        pGuias.Cria(gpu.dev.Get(), hlsl::Guias, "CSGuias", 1, 2, 4, "guias do historico da rede");
         fluxo.Cria(gpu.dev.Get());
         temporal.Cria(gpu.dev.Get());
         EsperaPasses();
@@ -360,17 +220,6 @@ RWTexture2D<float4> saida : register(u0);
             SetEnvironmentVariableW(L"DLSS5_TEMPORAL_MODE", std::to_wstring(temporalSessao).c_str());
             SetEnvironmentVariableW(L"DLSS5_TEMPORAL_ENHANCE_STRENGTH",
                                     std::to_wstring(std::clamp(cfg.realceTemporal, 0.f, 2.f)).c_str());
-        }
-        // o reuso adaptativo do ViT nao combina com o historico da rede: fica de fora nesta sessao sem mexer no ajuste
-        // (antes o cfg.reusoVit era zerado aqui e ia assim para o config.json ao sair)
-        if (cfg.reusoVit && temporalSessao == 0)
-        {
-            // reuso adaptativo do ViT (lmxxf): o runtime le uma vez, ao criar a rede
-            SetEnvironmentVariableW(L"DLSS5_VIT_ADAPTIVE", L"1");
-            vitAdaptativo = true;
-            SetEnvironmentVariableW(L"DLSS5_VIT_REUSE_PERIOD", L"4");
-            SetEnvironmentVariableW(L"DLSS5_HIP_GRAPH", L"0");
-            SetEnvironmentVariableW(L"DLSS5_HIP_VIT_BYTE_STREAM", L"0");
         }
         textoSalvo = cfg.Texto(); // os ajustes de config.json: o ponto de partida do "alterado"
         marca("shaders prontos");
@@ -397,9 +246,7 @@ RWTexture2D<float4> saida : register(u0);
         EncerraGravacao();
         rede.Encerra();
         cap.Para();
-        FechaFonte();
-        fa.Fecha();
-        AplicaCamada(false);
+        ultimoTex.Reset();
         painel.Destroi();
         ov.Destroi();
         GravaDestino();
@@ -764,12 +611,9 @@ RWTexture2D<float4> saida : register(u0);
             return;
         exePerfis = exeAlvo;
         perfilJogo = NomePerfilDoJogo(exeAlvo);
-        // a captura escolhida no painel vale: a do perfil trocava "buffer" por "API" ao ligar, sem avisar
-        const int fonteEscolhida = cfg.fonte;
         const bool temPerfil = CarregaDe(perfilJogo);
         if (!temPerfil)
             CarregaDe(L"");
-        cfg.fonte = fonteEscolhida;
         if (temPerfil)
             return;
         Log("perfil", Utf8(exeAlvo) + " ainda sem perfil: padrao do programa, salvo em " + Utf8(PerfilArq(perfilJogo)));
@@ -800,7 +644,6 @@ RWTexture2D<float4> saida : register(u0);
         pausado = true;
         SoltaPendente();
         ov.Mostra(false);
-        fb.SemEspera(); // sem quadros processados o jogo nao espera a edicao
     }
     // de volta: o que estava em voo e o historico sao de antes da pausa (o movimento parou de ser medido)
     void Retoma()
@@ -818,13 +661,8 @@ RWTexture2D<float4> saida : register(u0);
     void SegueJanela()
     {
         RECT r{};
-        if (imagem || buffer || !inteiro.w || !Captura::RetanguloCliente(Alvo(), r))
+        if (imagem || !inteiro.w || !Captura::RetanguloCliente(Alvo(), r))
             return;
-        if (captApi)
-        {
-            ov.Posiciona(r, hdr, inteiro.w, inteiro.h); // o back buffer nao precisa ter o tamanho da janela
-            return;
-        }
         const LONG cw = r.right - r.left, ch = r.bottom - r.top;
         if (cw < 16 || ch < 16)
         {
@@ -838,22 +676,10 @@ RWTexture2D<float4> saida : register(u0);
     {
         if (!h || h == ov.Janela() || h == painel.Janela())
             return;
-        // janela que ja fechou: GetWindowThreadProcessId deixa o pid como estava (0) e OpenProcess(0) e o erro 87
+        // janela que ja fechou
         if (!IsWindow(h))
         {
-            estadoBuffer = "nao conectou: a janela escolhida nao existe mais (o jogo fechou). Escolha de novo ou use Ctrl+Shift+D no jogo";
-            Log("buffer", estadoBuffer);
-            return;
-        }
-        fonteLigada = cfg.fonte;
-        if (cfg.fonte == 1)
-        {
-            LigaBuffer(h);
-            return;
-        }
-        if (cfg.fonte == 2)
-        {
-            LigaApi(h);
+            Log("app", "nao conectou: a janela escolhida nao existe mais (o jogo fechou). Escolha de novo ou use Ctrl+Shift+D no jogo");
             return;
         }
         CarregaPerfil(h);
@@ -863,29 +689,17 @@ RWTexture2D<float4> saida : register(u0);
         float esc = 1.f;
         const bool desejaHdr = ResolveHdrVideo(h, esc);
         escalaSdr = esc;
-        capCorAplicada = cfg.capturaCor;
         proxCheckHdr = GetTickCount64() + 1000;
         if (cap.Inicia(h, desejaHdr))
             zeraHistorico = true;
         hdr = cap.Hdr();
         capFp16Negado = desejaHdr && !hdr;
-        Log("app", hdr ? Fmt("monitor em HDR: branco SDR = %.0f nits", esc * 80.f)
-                       : (cfg.capturaCor == 1 ? std::string("captura compactada em SDR (BGRA8)")
-                                              : std::string("monitor em SDR")));
+        Log("app", hdr ? Fmt("monitor em HDR: branco SDR = %.0f nits", esc * 80.f) : std::string("monitor em SDR"));
     }
     bool hdr = false;
-    UINT pontePassada = 0;
     float escalaSdr = 1.f;
     float escalaUsada = 1.f;
 
-    // o painel escreve na memoria compartilhada com o jogo (o mouse do painel): solta antes de ela sair. Sem isso o
-    // Ctrl+Shift+D (desligar) deixava o painel com o ponteiro da memoria ja desfeita, e o quadro seguinte escrevia nela:
-    // o overlay fechava sem erro (0xc0000005 em Painel::DefineMouseJogo)
-    void FechaFonte()
-    {
-        painel.DefineMouseJogo(nullptr);
-        fb.Fecha();
-    }
     void Desliga()
     {
         // o que o usuario desligou fica desligado: nem o modulo dentro dele nem o exe escolhido religam sozinhos
@@ -897,52 +711,25 @@ RWTexture2D<float4> saida : register(u0);
                 pidRecusado = p;
         }
         cap.Para();
-        if (buffer)
-        {
-            pidRecusado = pidBuffer; // ProcuraJogo nao religa sozinho o que foi desligado
-            SoltaPendente(true);
-            gpu.Espera();
-            FechaFonte(); // sem batimento o modulo do jogo para de exportar e de somar
-            buffer = false;
-            alvoBuffer = nullptr;
-            estadoBuffer.clear(); // o estado e da conexao que acabou
-            fluxo.Reinicia();
-            temporal.Reinicia();
-            zeraHistorico = true;
-        }
-        if (captApi)
-        {
-            SoltaPendente(true);
-            gpu.Espera();
-            fa.Fecha(); // sem batimento o modulo para de copiar e, em 5 s, solta a VRAM
-            captApi = false;
-            quadroApi = 0;
-            ultEspacoApi = 0;
-            alvoBuffer = nullptr;
-            estadoBuffer.clear();
-            fluxo.Reinicia();
-            temporal.Reinicia();
-            zeraHistorico = true;
-        }
+        ultimoTex.Reset();
         SoltaPendente();
         proxCheckHdr = 0;
         ov.Mostra(false);
-        // desligado: a sessao da rede e o Ray Regeneration ficam (solta-los custava ~2,8 s ate a primeira resposta ao religar:
+        // desligado: a sessao da rede fica (solta-la custava ~2,8 s ate a primeira resposta ao religar:
         // modulos, pesos e a primeira execucao de novo); so os quadros no tamanho da rede saem. A VRAM fica no registro a cada
         // desligar (2026-11-06, Gears: o uso cresceu com liga/desliga e so voltou ao fechar o processo; causa ainda nao provada)
         gpu.Espera();
         UINT64 antes = 0, depois = 0, orc = 0, ram = 0;
         gpu.Memoria(antes, orc, ram);
-        for (Tex* t : {&inteiro, &inteiroA, &orig, &fed, &fedAnt, &origCrua})
+        for (Tex* t : {&inteiro, &inteiroA, &orig, &fed, &fedAnt})
             t->Solta();
-        origCruaValida = false;
         fedAntValido = false;
         gpu.Memoria(depois, orc, ram);
-        Log("memoria", Fmt("desligado: quadros soltos, rede e Ray Regeneration mantidos, VRAM do processo %llu -> %llu MB",
+        Log("memoria", Fmt("desligado: quadros soltos, rede mantida, VRAM do processo %llu -> %llu MB",
                            (unsigned long long)(antes >> 20), (unsigned long long)(depois >> 20)));
     }
-    // jogo com o modulo dentro (injetado antes) e o FSR rodando: com o Modo de Rede em
-    // buffer o overlay conecta sozinho, sem Ctrl+Shift+D (o que o usuario desligou fica desligado)
+    // o executavel escolhido no painel: o overlay conecta sozinho quando ele abrir, sem Ctrl+Shift+D (o que o usuario
+    // desligou fica desligado)
     void ProcuraJogo()
     {
         static auto ultima = std::chrono::steady_clock::now();
@@ -950,7 +737,6 @@ RWTexture2D<float4> saida : register(u0);
         if (Ligado() || agora - ultima < std::chrono::seconds(1))
             return;
         ultima = agora;
-        // o executavel escolhido no painel: liga sozinho quando ele abrir
         if (!exeEscolhido.empty())
             if (const DWORD pid = ProcessoDoExe(exeEscolhido, pidRecusado))
                 if (HWND h = JanelaDoProcesso(pid))
@@ -961,16 +747,6 @@ RWTexture2D<float4> saida : register(u0);
                         pidRecusado = pid;
                     return;
                 }
-        if (cfg.fonte != 1)
-            return;
-        if (const DWORD pid = ProcessoComModulo(pidRecusado))
-            if (HWND h = JanelaDoProcesso(pid))
-            {
-                Log("buffer", Fmt("jogo com o modulo dentro (pid %lu): conectando", (unsigned long)pid));
-                Liga(h);
-                if (!Ligado())
-                    pidRecusado = pid; // nao conectou: nao tenta de novo a cada segundo
-            }
     }
     std::wstring exeEscolhido; // bin\jogo_escolhido.txt: fora do config (que muda com o perfil do jogo)
     void LeExeEscolhido() { exeEscolhido = Largo(LeTexto(pasta + L"\\jogo_escolhido.txt")); }
@@ -1010,241 +786,13 @@ RWTexture2D<float4> saida : register(u0);
             reinterpret_cast<LPARAM>(&b));
         return b.achou;
     }
-    // captura de buffer: coloca a DLSS5Buffer.dll no jogo aberto (sem gravar nada na pasta dele) e espera o modulo
-    // aparecer (ele cria a memoria compartilhada no primeiro quadro do FSR/XeSS do jogo)
-    void LigaBuffer(HWND h)
-    {
-        DWORD pid = 0;
-        GetWindowThreadProcessId(h, &pid);
-        pidBuffer = pid;
-        exeJogo = ExeDoProcesso(pid);
-        // a DLL que as versoes com a geracao de quadros deixaram na pasta do jogo: sem isso o jogo seguiria abrindo com ela
-        avisoPastaJogo = LimpaPastaDoJogo(exeJogo);
-        if (!avisoPastaJogo.empty())
-            Log("buffer", avisoPastaJogo);
-        CarregaPerfil(h);
-        painel.Ancora(h);
-        painel.DefineJogo(h);
-        ResultadoInjecao r;
-        painel.DefineMouseJogo(nullptr); // Abre fecha a memoria compartilhada de antes
-        if (fb.Abre(gpu, pid))
-            r.ok = true; // o modulo ja esta no jogo (religou, ou e o jogo de teste)
-        else if (fb.VersaoRecusada())
-            // o modulo ja esta no jogo, de um protocolo que este overlay nao fala: injetar outro por cima nao resolve
-            // (e o jogo nega o acesso; a mensagem era "rode como administrador")
-            r.motivo = Fmt("o modulo dentro do jogo e de outra versao (protocolo %u; este overlay fala %u a %u)",
-                           fb.VersaoRecusada(), dlss5ov::kVersaoMinima, dlss5ov::kVersao);
-        else
-            r = InjetaBuffer(pid, Dll());
-        if (!r.ok)
-        {
-            estadoBuffer = "nao conectou: " + r.motivo;
-            if (fb.VersaoRecusada())
-                estadoBuffer += " | feche e abra o jogo";
-            Log("buffer", estadoBuffer);
-            return;
-        }
-        if (!r.motivo.empty())
-            Log("buffer", r.motivo);
-        IniciaSessao();
-        buffer = true;
-        alvoBuffer = h;
-        hdr = true; // a cor do jogo antes do tonemap e linear
-        escalaSdr = 1.f;
-        estadoBuffer = r.upscaler.empty() ? "esperando o jogo usar FSR 3.1 ou mais novo (escolha no menu grafico do jogo)"
-                                          : "esperando o primeiro quadro do " + r.upscaler;
-        if (!r.motivo.empty())
-            estadoBuffer += " | " + r.motivo;
-        fluxo.Reinicia();
-        temporal.Reinicia();
-        zeraHistorico = true;
-        ov.Mostra(false);
-        // o que a captura de buffer nao usa sai da VRAM: o jogo fica no limite do orcamento (quem precisar recria)
-        gpu.Espera();
-        ov.SoltaSwapchain();
-        fedAnt.Solta();
-        fluxo.Libera();
-        Log("buffer", "ligado em " + Utf8(exeAlvo));
-    }
-
-    // captura da API: a mesma DLL no jogo, mas a copia sai do Present (D3D11 e D3D12, com ou sem upscaler). Daqui em diante e o
-    // caminho da captura de video: janela do overlay, fluxo optico e o quadro ja com o HUD
-    void LigaApi(HWND h)
-    {
-        DWORD pid = 0;
-        GetWindowThreadProcessId(h, &pid);
-        exeJogo = ExeDoProcesso(pid);
-        avisoPastaJogo = LimpaPastaDoJogo(exeJogo);
-        if (!avisoPastaJogo.empty())
-            Log("api", avisoPastaJogo);
-        CarregaPerfil(h);
-        painel.Ancora(h);
-        painel.DefineJogo(h);
-        // Vulkan com a camada, ou o modulo que ja estava no jogo: a memoria ja existe e nao ha o que injetar
-        ResultadoInjecao r;
-        r.ok = fa.Abre(gpu, pid, h);
-        if (!r.ok)
-        {
-            r = InjetaBuffer(pid, Dll(), true);
-            if (r.ok && !fa.Abre(gpu, pid, h))
-            {
-                r.ok = false;
-                r.motivo = "o modulo dentro do jogo e de uma versao antiga: feche e abra o jogo";
-            }
-        }
-        // jogo Vulkan com a camada ligada: ela abre a memoria no primeiro swapchain, e Quadro tenta de novo ate la
-        const bool esperaCamada = !r.ok && r.vulkan && camadaVulkan;
-        if (!r.ok && !esperaCamada)
-        {
-            estadoBuffer = "nao conectou: " + r.motivo;
-            Log("api", estadoBuffer);
-            return;
-        }
-        if (esperaCamada)
-            r.motivo.clear();
-        if (!r.motivo.empty())
-            Log("api", r.motivo);
-        IniciaSessao();
-        float esc = 1.f;
-        hdr = MonitorHdr(gpu, h, esc);
-        escalaSdr = esc;
-        proxCheckHdr = GetTickCount64() + 1000;
-        ultEspacoApi = 0;
-        Log("app", hdr ? Fmt("monitor em HDR: branco SDR = %.0f nits", esc * 80.f) : std::string("monitor em SDR"));
-        captApi = true;
-        alvoBuffer = h;
-        quadroApi = 0;
-        apiDesde = GetTickCount64();
-        estadoBuffer = "esperando o primeiro quadro do jogo";
-        if (!r.motivo.empty())
-            estadoBuffer += " | " + r.motivo;
-        fluxo.Reinicia();
-        temporal.Reinicia();
-        zeraHistorico = true;
-        Log("api", "ligado em " + Utf8(exeAlvo));
-    }
-    // A camada Vulkan: registrada so enquanto o overlay esta aberto com a opcao ligada (camada_vulkan.txt: fora do config, que muda
-    // com o perfil do jogo). Sem o evento ela recusa carregar, entao um registro que sobrou de uma queda nao faz nada; a proxima
-    // abertura do overlay o tira.
-    bool camadaVulkan = false;
-    HANDLE camadaEvento = nullptr;
-    void LeCamada() { camadaVulkan = LeTexto(pasta + L"\\camada_vulkan.txt").rfind("1", 0) == 0; }
-    void AplicaCamada(bool liga)
-    {
-        static const wchar_t* const kChave = L"SOFTWARE\\Khronos\\Vulkan\\ImplicitLayers";
-        const std::wstring manifesto = pasta + L"\\captura\\DLSS5Camada.json";
-        HKEY k = nullptr;
-        if (RegOpenKeyExW(HKEY_CURRENT_USER, kChave, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &k) == ERROR_SUCCESS)
-        {
-            // os nossos, inclusive de outra pasta (o overlay foi movido): as camadas de outros programas ficam
-            std::vector<std::wstring> nossos;
-            wchar_t nome[1024];
-            for (DWORD i = 0;; ++i)
-            {
-                DWORD n = 1024;
-                if (RegEnumValueW(k, i, nome, &n, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS)
-                    break;
-                const std::wstring v = nome;
-                static const std::wstring kFim = L"\\DLSS5Camada.json";
-                if (v.size() >= kFim.size() && !_wcsicmp(v.c_str() + v.size() - kFim.size(), kFim.c_str()))
-                    nossos.push_back(v);
-            }
-            for (const auto& v : nossos)
-                if (!(liga && !_wcsicmp(v.c_str(), manifesto.c_str())))
-                    RegDeleteValueW(k, v.c_str());
-            RegCloseKey(k);
-        }
-        if (!liga)
-        {
-            if (camadaEvento)
-                CloseHandle(camadaEvento);
-            camadaEvento = nullptr;
-            return;
-        }
-        if (GetFileAttributesW(manifesto.c_str()) == INVALID_FILE_ATTRIBUTES)
-        {
-            Log("api", "camada Vulkan: DLSS5Camada.json nao encontrado em " + Utf8(manifesto));
-            return;
-        }
-        if (!camadaEvento)
-            camadaEvento = CreateEventW(nullptr, TRUE, FALSE, dlss5ov::kEventoCamada);
-        const DWORD zero = 0; // 0 = o carregador abre o manifesto
-        if (RegCreateKeyExW(HKEY_CURRENT_USER, kChave, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr) == ERROR_SUCCESS)
-        {
-            RegSetValueExW(k, manifesto.c_str(), 0, REG_DWORD, reinterpret_cast<const BYTE*>(&zero), sizeof zero);
-            RegCloseKey(k);
-            Log("api", "camada Vulkan registrada: vale para o que abrir daqui em diante");
-        }
-    }
-    void DefineCamada(bool liga)
-    {
-        camadaVulkan = liga;
-        if (FILE* f = _wfopen((pasta + L"\\camada_vulkan.txt").c_str(), L"wb"))
-        {
-            fputs(liga ? "1" : "0", f);
-            fclose(f);
-        }
-        if (liga)
-            DeleteFileW((pasta + L"\\captura\\DLSS5Camada.log").c_str());
-        AplicaCamada(liga);
-    }
-    // o back buffer vem como o jogo o escreveu: como ler (o passa do CSInteiro)
-    static bool EspacoHdr(UINT e)
-    {
-        return e == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 + 1 ||
-               e == DXGI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020 + 1 ||
-               e == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 + 1;
-    }
-    UINT EntradaApi(DXGI_FORMAT f) const
-    {
-        constexpr UINT kPqFull = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 + 1;
-        constexpr UINT kPqStudio = DXGI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020 + 1;
-        const UINT e = fa.EspacoCor();
-        if (f == DXGI_FORMAT_R16G16B16A16_FLOAT)
-            return hdr ? 0u : 3u;
-        if (e == kPqStudio)
-            return 4u;
-        // 10 bits sem o jogo ter dito (ele escolheu antes do gancho): HDR10 se o monitor esta em HDR
-        if (e == kPqFull || (f == DXGI_FORMAT_R10G10B10A2_UNORM && !e && hdr))
-            return 2u;
-        return hdr ? 1u : 0u;
-    }
-    void AtualizaHdrApi(HWND h)
-    {
-        const UINT ec = fa.EspacoCor();
-        const ULONGLONG agora = GetTickCount64();
-        if (ec == ultEspacoApi && agora < proxCheckHdr)
-            return;
-        ultEspacoApi = ec;
-        proxCheckHdr = agora + 1000;
-        float esc = escalaSdr;
-        const bool monHdr = MonitorHdr(gpu, h, esc);
-        const bool novoHdr = EspacoHdr(ec) || monHdr;
-        escalaSdr = esc;
-        if (novoHdr != hdr)
-        {
-            hdr = novoHdr;
-            zeraHistorico = true;
-            Log("api", hdr ? Fmt("HDR dinamico ativo (espaco %u, branco SDR = %.0f nits)", ec, esc * 80.f)
-                           : std::string("HDR dinamico desligado (SDR)"));
-        }
-    }
     bool ResolveHdrVideo(HWND h, float& esc)
     {
         esc = 1.f;
-        if (cfg.capturaCor == 1)
-            return false;
-        const bool monHdr = MonitorHdr(gpu, h, esc);
-        return cfg.capturaCor == 2 ? true : monHdr;
+        return MonitorHdr(gpu, h, esc);
     }
     bool AtualizaHdrVideo(HWND h)
     {
-        if (cfg.capturaCor != capCorAplicada)
-        {
-            capCorAplicada = cfg.capturaCor;
-            capFp16Negado = false;
-            proxCheckHdr = 0;
-        }
         const ULONGLONG agora = GetTickCount64();
         if (agora < proxCheckHdr)
             return false;
@@ -1260,8 +808,7 @@ RWTexture2D<float4> saida : register(u0);
             if (desejaHdr && !hdr)
                 capFp16Negado = true;
             Log("app", hdr ? Fmt("HDR dinamico ativo: branco SDR = %.0f nits", esc * 80.f)
-                           : (cfg.capturaCor == 1 ? std::string("Captura compactada em SDR (BGRA8)")
-                                                  : std::string("HDR dinamico desligado (SDR)")));
+                           : std::string("HDR dinamico desligado (SDR)"));
             return true;
         }
         return false;
@@ -1301,7 +848,6 @@ RWTexture2D<float4> saida : register(u0);
         orig.Cria(gpu.dev.Get(), dw, dh, DXGI_FORMAT_R16G16B16A16_FLOAT, L"original no tamanho da rede");
         fed.Cria(gpu.dev.Get(), dw, dh, DXGI_FORMAT_R16G16B16A16_FLOAT, L"proxy (alimentado)", true, true);
         saida.Cria(gpu.dev.Get(), fw, fh, fmtSaida, L"saida");
-        // recriadas no tamanho novo quando o denoise estiver ligado (a GPU ja esta parada aqui)
         if (!dumpPasta.empty())
             saidaAnt.Cria(gpu.dev.Get(), fw, fh, fmtSaida, L"saida anterior", false);
         // o movimento e alocado no quadro que precisar dele (PrecisaMovimento), ja no tamanho novo
@@ -1313,71 +859,19 @@ RWTexture2D<float4> saida : register(u0);
         Log("app", Fmt("janela %ux%u, rede %ux%u", fw, fh, dw, dh));
     }
     // Os formatos escolhidos no painel. A cor (quadro inteiro e o que o jogo exporta) e a edicao que vai para o jogo.
-    // Quadro com realce (HDR ou buffer): os UNORM cortariam acima de 1, a cor fica em float. A edicao e relativa, vale nos dois
+    // Quadro com realce (HDR): os UNORM cortariam acima de 1, a cor fica em float
     struct FormatosCor
     {
-        DXGI_FORMAT inteiro, inteiroUav, inteiroSrv, corJogo, edicaoJogo;
+        DXGI_FORMAT inteiro, inteiroUav, inteiroSrv;
         bool alfaFora, srgb;
     };
-    FormatosCor formatos{DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT,
-                         DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, false, false};
+    FormatosCor formatos{DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, false,
+                         false};
     Tex inteiroA; // a folga do quadro inteiro quando ele nao tem alfa (R11G11B10_FLOAT)
-    int ciclaFormato = 0; // --cicla-formato Q: troca o formato a cada Q quadros (o teste de que a troca nao acumula VRAM)
     FormatosCor FormatosAgora() const
     {
         const DXGI_FORMAT f16 = DXGI_FORMAT_R16G16B16A16_FLOAT;
-        return {f16, f16, f16, f16, f16, false, false};
-    }
-    static const char* NomeFormato(DXGI_FORMAT f)
-    {
-        switch (f)
-        {
-        case DXGI_FORMAT_R11G11B10_FLOAT: return "R11G11B10_FLOAT";
-        case DXGI_FORMAT_R10G10B10A2_UNORM: return "R10G10B10A2_UNORM";
-        case DXGI_FORMAT_R16G16B16A16_UNORM: return "R16G16B16A16_UNORM";
-        case DXGI_FORMAT_R8G8B8A8_SNORM: return "R8G8B8A8_SNORM";
-        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: return "R8G8B8A8_UNORM";
-        default: return "R16G16B16A16_FLOAT";
-        }
-    }
-    std::string TextoFormatos() const
-    {
-        std::string t = std::string("Em uso: cor ") + NomeFormato(formatos.inteiroSrv) + (formatos.alfaFora ? " + R8_UNORM" : "");
-        if (buffer)
-            t += std::string(", edição ") + NomeFormato(formatos.edicaoJogo) +
-                 (formatos.edicaoJogo == DXGI_FORMAT_R10G10B10A2_UNORM ? " + R8_UNORM" : "");
-        return t;
-    }
-    // O denoise do grao da rede: filtra a edicao dela (o sinal ruidoso, com sinal, log2(saida / cor)) no tamanho da rede, onde o
-    // grao tem 1 pixel, com a imagem do jogo so como guia, antes de ela ser ampliada e composta. Como o NRD pede ("de-modulated
-    // before denoising"): onde a rede nao mexeu a edicao e zero e nada muda, e o detalhe do jogo nao passa pelo filtro.
-    // reconstrucao -> acumulacao -> filtro de bordas. Devolve a edicao filtrada, em SRV
-    uint64_t quadroDnEdicao = 0;
-    // jogo: o sinal e o quadro pronto (jogo + rede), na resolucao da tela, no lugar da edicao no tamanho da rede
-    // o CAS: o manual, ou o automatico medido (RayRegen kBordas)
-    float CasEfetivo() const { return cfg.dnCas < 0.f ? rayRegen.CasAuto() : cfg.dnCas; }
-    Tex* DenoiseEdicao(ID3D12GraphicsCommandList*, Tex* ed, bool)
-    {
-        return ed;
-    }
-    // o que falta, dito no painel: sem isto o denoise parece funcionar com a profundidade fixa
-    std::string EstadoDenoise()
-    {
-        if (!cfg.dnAtivo)
-            return "";
-        std::string s;
-        if (captApi && !fa.Prof() && cfg.dnRegenProf)
-        {
-            if (fa.Api() == dlss5ov::kApiVulkan)
-                s = ", sem profundidade (Vulkan)";
-            else if (fa.ProfRecusada() == dlss5ov::kProfSemVram)
-                s = ", sem profundidade: nao coube na VRAM";
-            else if (fa.ProfRecusada())
-                s = Fmt(", sem profundidade: o buffer do jogo esta no formato %u, que nao da para copiar", fa.ProfRecusada());
-            else
-                s = ", sem profundidade: nenhum buffer achado nesta tela";
-        }
-        return rayRegen.Estado().empty() ? s : s + ", " + rayRegen.Estado();
+        return {f16, f16, f16, false, false};
     }
     void RecriaSessaoRede()
     {
@@ -1396,51 +890,11 @@ RWTexture2D<float4> saida : register(u0);
     UINT imgW = 0, imgH = 0;
     DXGI_FORMAT imgFmt = DXGI_FORMAT_R8G8B8A8_UNORM;
     // ---- reproducao (--reproduz pasta): os quadros gravados (Ctrl+Shift+G) entram como entrada, um por quadro ----
-    // Gravacao da captura de buffer (tem "dist"): o movimento e a distancia gravados entram no lugar dos buffers do jogo
-    // (DoJogo, oclusao reconstruida, acumulo exato) -- o modo buffer inteiro fora do jogo, deterministico.
-    bool reproducao = false, repJogo = false;
-    Tex repMov, repProf; // movimento (pixels da rede) e "profundidade" 1 / distancia (Z invertido infinito, perto = 1)
+    bool reproducao = false;
     std::wstring pastaReproducao;
     int quadrosReproducao = 0;
     ComPtr<ID3D12Resource> uploadReproducao;
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT fpReproducao{};
-    bool Exata() const { return buffer || repJogo; } // movimento e distancia do jogo (ao vivo ou gravados)
-    // sobe bytes (linhas de w * bpp) para a textura t (GPU ociosa; so na reproducao)
-    void SobeTex(Tex& t, const std::vector<unsigned char>& b, UINT bpp)
-    {
-        const auto rd = t.r->GetDesc();
-        D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
-        UINT64 total = 0;
-        gpu.dev->GetCopyableFootprints(&rd, 0, 1, 0, &fp, nullptr, nullptr, &total);
-        D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_UPLOAD};
-        D3D12_RESOURCE_DESC bd{};
-        bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        bd.Width = total;
-        bd.Height = bd.DepthOrArraySize = bd.MipLevels = 1;
-        bd.SampleDesc.Count = 1;
-        bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        ComPtr<ID3D12Resource> up;
-        Ck(gpu.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-                                            IID_PPV_ARGS(&up)),
-           "upload(reproducao jogo)");
-        unsigned char* m = nullptr;
-        up->Map(0, nullptr, (void**)&m);
-        for (UINT y = 0; y < t.h; ++y)
-            memcpy(m + fp.Offset + size_t(y) * fp.Footprint.RowPitch, b.data() + size_t(y) * t.w * bpp, size_t(t.w) * bpp);
-        up->Unmap(0, nullptr);
-        Ck(al[0]->Reset(), "reset");
-        Ck(cl[0]->Reset(al[0].Get(), nullptr), "list");
-        t.Para(cl[0].Get(), D3D12_RESOURCE_STATE_COPY_DEST);
-        D3D12_TEXTURE_COPY_LOCATION dst{t.r.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
-        D3D12_TEXTURE_COPY_LOCATION src{up.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
-        src.PlacedFootprint = fp;
-        cl[0]->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
-        t.Para(cl[0].Get(), D3D12_RESOURCE_STATE_COMMON);
-        cl[0]->Close();
-        ID3D12CommandList* l[] = {cl[0].Get()};
-        gpu.fila->ExecuteCommandLists(1, l);
-        gpu.Espera();
-    }
     bool AbreReproducao(const std::wstring& p)
     {
         FILE* f = nullptr;
@@ -1466,13 +920,6 @@ RWTexture2D<float4> saida : register(u0);
         quadrosReproducao = n;
         pastaReproducao = p;
         reproducao = true;
-        repJogo = cab.find("\"dist\":") != std::string::npos;
-        if (repJogo)
-        {
-            repMov.Cria(gpu.dev.Get(), imgW, imgH, DXGI_FORMAT_R16G16_FLOAT, L"reproducao movimento", false);
-            repProf.Cria(gpu.dev.Get(), imgW, imgH, DXGI_FORMAT_R32_FLOAT, L"reproducao profundidade", false);
-            Log("reproducao", "gravacao da captura de buffer: movimento e distancia gravados no lugar dos buffers do jogo");
-        }
         imgFmt = DXGI_FORMAT_R16G16B16A16_FLOAT;
         D3D12_HEAP_PROPERTIES hp{};
         hp.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -1528,28 +975,8 @@ RWTexture2D<float4> saida : register(u0);
         ID3D12CommandList* l[] = {cl[0].Get()};
         gpu.fila->ExecuteCommandLists(1, l);
         gpu.Espera();
-        if (repJogo)
-        {
-            auto le = [&](const wchar_t* nome, size_t bytes) {
-                std::vector<unsigned char> b(bytes);
-                wchar_t a[64];
-                swprintf(a, 64, L"\\%04d_%s.raw", i, nome);
-                FILE* g = nullptr;
-                _wfopen_s(&g, (pastaReproducao + a).c_str(), L"rb");
-                if (!g || fread(b.data(), 1, bytes, g) != bytes)
-                    throw std::runtime_error("reproducao: falta o movimento ou a distancia gravada");
-                fclose(g);
-                return b;
-            };
-            SobeTex(repMov, le(L"mov", size_t(imgW) * imgH * 4), 4);
-            auto z = le(L"dist", size_t(imgW) * imgH * 4);
-            float* zf = reinterpret_cast<float*>(z.data());
-            for (size_t k = 0; k < size_t(imgW) * imgH; ++k)
-                zf[k] = 1.f / std::max(zf[k], 1e-6f); // Dist(d) = perto / d com perto = 1 devolve a distancia gravada
-            SobeTex(repProf, z, 4);
-        }
     }
-    float hdrSintetico = 0; // --hdr-sintetico <nits>: a foto vira scRGB (SoftKnee inverso x branco) para testar o caminho HDR
+    float hdrSintetico = 0; // --hdr-sintetico <nits>: a foto vira scRGB como um jogo HDR entrega (luz linear x branco de papel)
     bool CarregaImagem(const std::wstring& arq)
     {
         ComPtr<IWICImagingFactory> f;
@@ -1571,7 +998,7 @@ RWTexture2D<float4> saida : register(u0);
         UINT bpp = 4;
         if (hdrSintetico > 0)
         {
-            // HDR sintetico: linear * (o inverso do SoftKnee: o ombro vira folga acima do branco) * branco em scRGB
+            // HDR sintetico: o SDR em luz linear x branco de papel em scRGB, como um jogo em HDR entrega
             const float esc = hdrSintetico / 80.f;
             std::vector<unsigned char> h(size_t(imgW) * imgH * 8);
             auto lin = [](float c) { return c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f); };
@@ -1580,14 +1007,6 @@ RWTexture2D<float4> saida : register(u0);
                 float c[3];
                 for (int k = 0; k < 3; ++k)
                     c[k] = lin(px[i * 4 + k] / 255.f);
-                const float m = std::max(c[0], std::max(c[1], c[2]));
-                if (m > 0.75f)
-                {
-                    const float y = std::min(m, 0.99999f);
-                    const float inv = 0.75f - 0.25f * std::log(1.f - (y - 0.75f) / 0.25f);
-                    for (float& v : c)
-                        v *= inv / m;
-                }
                 uint16_t* d = reinterpret_cast<uint16_t*>(&h[i * 8]);
                 for (int k = 0; k < 3; ++k)
                     d[k] = DirectX::PackedVector::XMConvertFloatToHalf(c[k] * esc);
@@ -1649,10 +1068,9 @@ RWTexture2D<float4> saida : register(u0);
     }
 
     // ---- profundidade da rede: niveis de blocos residuais pulados (do mais barato de perder ao mais caro) ----
-    // 0 = 71 blocos, 1 = 68, 2 = 63, 3 = 55, 4 = 47. O runtime (SetDynamicSkip) recusa 31..38 com o reuso adaptativo
-    // do ViT e exige um bloco vivo em cada cadeia C32 (1..4, 66..69); o adaptador aceita a lista e so a reenvia, entao
-    // um nivel recusado nao avisa: o teto fica aqui.
-    int NivelMaximo() const { return vitAdaptativo ? 3 : 4; }
+    // 0 = 71 blocos, 1 = 68, 2 = 63, 3 = 55, 4 = 47. O runtime (SetDynamicSkip) exige um bloco vivo em cada cadeia C32
+    // (1..4, 66..69); o adaptador aceita a lista e so a reenvia, entao um nivel recusado nao avisa: o teto fica aqui.
+    int NivelMaximo() const { return 4; }
     static std::vector<uint32_t> BlocosDoNivel(int n)
     {
         std::vector<uint32_t> v;
@@ -1709,80 +1127,17 @@ RWTexture2D<float4> saida : register(u0);
     bool Quadro()
     {
         Captura::Quadro q;
-        FonteBuffer::Quadro qb;
         auto t0 = std::chrono::steady_clock::now();
-        bool comMov = false, temMov = false, movDenoise = false;
+        bool comMov = false, temMov = false;
         bool chegou = false, velha = false;
         bool retomouPendente = false;
         const D3D12_RESOURCE_STATES SRV =
             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         ID3D12GraphicsCommandList* c = nullptr;
-        if (buffer)
-        {
-            if (!IsWindow(alvoBuffer))
-            {
-                Desliga();
-                return false;
-            }
-            if (!fb.Aberta())
-            {
-                DWORD pid = 0;
-                GetWindowThreadProcessId(alvoBuffer, &pid);
-                painel.DefineMouseJogo(nullptr);
-                if (!fb.Abre(gpu, pid))
-                    return false;
-            }
-            const double refMs = redeMsMedio > 0.0 ? redeMsMedio : msMedio;
-            if (refMs > 95.0)
-                redeLenta = true;
-            else if (refMs < 70.0)
-                redeLenta = false;
-            esperaAtiva = cfg.antesDoFsr ? cfg.antesDoFsrEspera : (atraso < 0 && (!redeLenta || cfg.sincronizaRedeLenta));
-            fb.Batimento(true, cfg.modo != 1 && redeOk, esperaAtiva ? 2u : 0u, esperaAtiva ? 1u : 0u, 0u, cfg.antesDoFsr);
-            prazoAtivo = uint32_t(std::clamp(refMs > 0.0 ? refMs * 2.0 + 40.0 : 130.0, 100.0, 900.0));
-            fb.DefinePrazo(prazoAtivo);
-        }
-        else if (captApi)
-        {
-            if (!IsWindow(alvoBuffer))
-            {
-                Desliga();
-                estadoBuffer = "o jogo fechou";
-                return false;
-            }
-            if (!fa.Aberta())
-            {
-                // jogo Vulkan esperando a camada abrir a memoria (no primeiro swapchain)
-                static ULONGLONG tentaEm = 0;
-                const ULONGLONG agora = GetTickCount64();
-                if (agora >= tentaEm)
-                {
-                    tentaEm = agora + 500;
-                    DWORD pid = 0;
-                    GetWindowThreadProcessId(alvoBuffer, &pid);
-                    fa.Abre(gpu, pid, alvoBuffer);
-                }
-                if (!fa.Aberta())
-                {
-                    if (agora - apiDesde > 8000)
-                        estadoBuffer = "nao conectou: o jogo abriu antes da camada Vulkan. Feche e abra o jogo com o overlay aberto";
-                    return false;
-                }
-            }
-            fa.Batimento();
-            fa.QuerProf((cfg.dnAtivo && cfg.dnRegenProf) || HistoricoRede());
-        }
         if (redePendente)
         {
             if (!rede.EmVoo())
             {
-                if (buffer && fb.Aberta())
-                    fb.Consumido(qbPendente.n);
-                if (captApi && quadroApiPendente)
-                {
-                    fa.Consumido(quadroApiPendente);
-                    quadroApi = quadroApiPendente = 0;
-                }
                 redePendente = false;
                 return false;
             }
@@ -1791,22 +1146,11 @@ RWTexture2D<float4> saida : register(u0);
             {
                 const double emVooMs =
                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tEnvio).count();
-                const bool vivo = buffer ? fb.JogoVivo() : (!captApi || fa.JogoVivo());
-                if (vivo && emVooMs < 6000.0)
+                if (emVooMs < 6000.0)
                     return false;
-                if (emVooMs >= 6000.0)
-                {
-                    static int ditosLenta = 0;
-                    if (ditosLenta++ < 10)
-                        Log("rede", Fmt("rede em voo ha %.0f ms (VRAM cheia): liberando slot sem travar a tela", emVooMs));
-                }
-                if (buffer && fb.Aberta())
-                    fb.Consumido(qbPendente.n);
-                if (captApi && quadroApiPendente)
-                {
-                    fa.Consumido(quadroApiPendente);
-                    quadroApi = quadroApiPendente = 0;
-                }
+                static int ditosLenta = 0;
+                if (ditosLenta++ < 10)
+                    Log("rede", Fmt("rede em voo ha %.0f ms (VRAM cheia): liberando slot sem travar a tela", emVooMs));
                 redePendente = false;
                 return false;
             }
@@ -1816,54 +1160,17 @@ RWTexture2D<float4> saida : register(u0);
                 chegou = true;
                 velha = quadroEnvio < quadroCorte;
             }
-            qb = qbPendente;
-            quadroApi = quadroApiPendente;
-            quadroApiPendente = 0;
             q = qPendente;
             t0 = t0Pendente;
             comMov = pendenteComMov;
             temMov = pendenteTemMov;
-            movDenoise = pendenteMovDenoise;
             redePendente = false;
             retomouPendente = true;
             desc.Reinicia();
         }
         if (!retomouPendente)
         {
-        if (buffer)
-        {
-            if (ciclaFormato && quadros && quadros % ciclaFormato == 0)
-            {
-                cfg.formatoCor = (cfg.formatoCor + 1) % 5;
-                Log("memoria", Fmt("teste: formato %d", cfg.formatoCor));
-            }
-            {
-                const FormatosCor ff = FormatosAgora();
-                fb.DefineFormatos(ff.corJogo, ff.edicaoJogo);
-            }
-            if (!fb.Pega(qb))
-            {
-                if (fb.Aberta() && !fb.JogoVivo())
-                    estadoBuffer = "o jogo parou de mandar quadros (FSR desligado ou jogo pausado)";
-                else if (const std::string e = fb.Erro(); !e.empty())
-                    estadoBuffer = "nao conectou: texturas da captura nao criadas " + e;
-                return false;
-            }
-            quadroJogo = qb.n;
-            q.tex = qb.cor->r.Get();
-            q.fmt = qb.cor->fmt;
-            q.w = qb.cor->w;
-            q.h = qb.cor->h;
-            q.cercaValor = 0;
-            estadoBuffer = Fmt("conectado: %ux%u, cor sem HUD, profundidade e movimento do jogo", q.w, q.h) + EstadoDenoise();
-            if (qb.reset && temporal.Valido())
-            {
-                temporal.Reinicia(); // o jogo avisou corte de cena
-                zeraHistorico = true;
-                quadroCorte = quadros;
-            }
-        }
-        else if (imagem)
+        if (imagem)
         {
             q.tex = imagem.Get();
             q.fmt = imgFmt;
@@ -1871,65 +1178,37 @@ RWTexture2D<float4> saida : register(u0);
             q.h = imgH;
             q.cercaValor = 0;
         }
-        else if (captApi)
-        {
-            // saiu antes de usar o quadro passado (Ritmo, janela minimizada): o slot volta ao jogo
-            if (quadroApi)
-            {
-                fa.Consumido(quadroApi);
-                quadroApi = 0;
-            }
-            if (HWND j = fa.JanelaSwap(); j && j != alvoBuffer && IsWindow(j))
-            {
-                Log("api", "o jogo apresenta em outra janela: seguindo ela");
-                alvoBuffer = j;
-                fa.DefineAlvo(j);
-            }
-            Tex* t = nullptr;
-            if (!fa.Pega(t, quadroApi))
-            {
-                if (*fa.Erro())
-                    estadoBuffer = std::string("nao conectou: ") + fa.Erro();
-                else if (!fa.JogoVivo() && GetTickCount64() - apiDesde > 3000)
-                    estadoBuffer = "o jogo nao esta apresentando quadros (pausado, ou a tela dele nao e DirectX 11, 12 nem Vulkan)";
-                return false;
-            }
-            q.tex = t->r.Get();
-            q.fmt = t->fmt;
-            q.w = t->w;
-            q.h = t->h;
-            q.cercaValor = 0; // so pega o que a GPU do jogo ja terminou
-            AtualizaHdrApi(alvoBuffer);
-            const UINT ent = EntradaApi(q.fmt);
-            const char* corTag = (ent == 2 || ent == 4) ? ", HDR10 PQ" : hdr ? ", HDR" : "";
-            estadoBuffer = (fa.Api() == dlss5ov::kApiVulkan ? std::string("conectado: Vulkan") : Fmt("conectado: DirectX %u", fa.Api())) +
-                           Fmt(", %ux%u%s, com HUD, movimento por fluxo optico%s", q.w, q.h, corTag,
-                               fa.Prof() ? (fa.ProfExata() ? ", profundidade do FSR" : ", profundidade do jogo") : "") +
-                           EstadoDenoise();
-        }
         else
         {
             if (AtualizaHdrVideo(Alvo()))
                 return false;
-            if (!cap.Pega(q))
-                return false;
+            if (cap.Pega(q))
+            {
+                ultimoQ = q;
+                ultimoTex = q.tex;
+            }
+            else
+            {
+                // janela parada (navegador, menu, jogo pausado) nao entrega quadro novo: com um ajuste mexido, o ultimo
+                // quadro volta a passar pela rede para o ajuste aparecer na hora, sem desligar e ligar o efeito
+                if (!ultimoTex || GetTickCount64() > reprocessaAte)
+                    return false;
+                q = ultimoQ;
+                q.tex = ultimoTex.Get();
+                q.novoTamanho = false;
+            }
         }
         t0 = std::chrono::steady_clock::now();
         RECT r{};
-        if (!imagem && !buffer && (IsIconic(Alvo()) || !Captura::RetanguloCliente(Alvo(), r)))
+        if (!imagem && (IsIconic(Alvo()) || !Captura::RetanguloCliente(Alvo(), r)))
         {
-            if (captApi && quadroApi)
-            {
-                fa.Consumido(quadroApi);
-                quadroApi = 0;
-            }
             ov.Mostra(false);
             return false;
         }
-        if (!buffer && !captApi && !imagem && !cap.Hdr())
+        if (!imagem && !cap.Hdr())
             hdr = false;
         Garante(q.w, q.h);
-        if (captApi || (!imagem && !buffer))
+        if (!imagem)
             ov.Posiciona(r, hdr, q.w, q.h);
         desc.Reinicia();
 
@@ -1941,29 +1220,16 @@ RWTexture2D<float4> saida : register(u0);
             Ck(gpu.fila->Wait(cap.Cerca(), q.cercaValor), "Wait(captura)");
         Barreira(c, q.tex, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         inteiro.Para(c, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        // branco de papel: o do usuario em nits ou o branco SDR do Windows (HDR); ponte: auto = SDR direto, HDR SoftKnee
+        // branco de papel: o do usuario em nits ou o branco SDR do Windows (HDR)
         float escK = cfg.brancoNits > 0.f ? cfg.brancoNits / 80.f : escalaSdr;
         escalaUsada = escK;
-        // a luz direta (4) e para luz de cena (captura de buffer): na captura de video o quadro ja passou pelo tonemap do
-        // jogo e, em HDR, a neve a varias vezes o branco satura o codificador (no TLOU2 em HDR a imagem ficou quase
-        // preta e borrada com ela). Ali ela vira a automatica.
-        const int ponteCfg = (cfg.ponte == 4 && !Exata()) ? -1 : cfg.ponte;
-        const UINT ponte = ponteCfg < 0 ? (hdr ? 1u : 0u) : (UINT)std::clamp(ponteCfg, 0, 4);
-        pontePassada = ponte;
-        UINT k[16] = {inteiro.w, inteiro.h, fed.w, fed.h, hdr ? 1u : 0u, 0, ponte, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-        memcpy(&k[11], &cfg.preLimiarSombra, 4);
-        memcpy(&k[12], &cfg.preCor, 4);
-        const UINT entShader = captApi ? EntradaApi(q.fmt)
-                                       : (!buffer && !imagem && hdr && q.fmt == DXGI_FORMAT_B8G8R8A8_UNORM) ? 1u : 0u;
-        k[13] = (reproducao ? 1u : 0u) | (entShader << 1);
-        memcpy(&k[8], &cfg.preLuz, 4);
-        memcpy(&k[9], &cfg.preSombra, 4);
-        memcpy(&k[10], &cfg.preLimiar, 4);
+        UINT k[11] = {inteiro.w, inteiro.h, fed.w, fed.h, hdr ? 1u : 0u, 0, 0, 0, 0, 0, 0};
+        // 1 = quadro BGRA8 (janela SDR) com o monitor em HDR: a cor e sRGB, nao scRGB
+        const UINT entShader = (!imagem && hdr && q.fmt == DXGI_FORMAT_B8G8R8A8_UNORM) ? 1u : 0u;
+        k[8] = (reproducao ? 1u : 0u) | (entShader << 1);
         memcpy(&k[5], &escK, 4);
-        const float expK = std::max(cfg.temporal.exposicao, 1e-3f);
-        memcpy(&k[7], &expK, 4);
-        k[14] = formatos.alfaFora ? 1u : 0u;
-        k[15] = formatos.srgb ? 1u : 0u;
+        k[9] = formatos.alfaFora ? 1u : 0u;
+        k[10] = formatos.srgb ? 1u : 0u;
         if (formatos.alfaFora)
             inteiroA.Para(c, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         // (sem alfa fora o u1 nao e escrito)
@@ -1982,144 +1248,37 @@ RWTexture2D<float4> saida : register(u0);
         orig.Para(c, SRV);
         fed.Para(c, SRV);
         Barreira(c, q.tex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
-        if (buffer)
-        {
-            // Z invertido: o que o jogo diz ao FSR, senao o medido pelo DoJogo; o jogo reprojeta a edicao com a mesma
-            // conta de distancia
-            invertidaUsada = qb.profInvertidaConhecida ? qb.profInvertida : fluxo.InvertidaMedida();
-            fb.DefineInvertida(invertidaUsada);
-        }
-        // o movimento (fluxo optico na captura de video, o do jogo na de buffer) so serve ao historico da propria rede, a
-        // exibicao "Movimento", a gravacao e a profundidade automatica -- e, na captura de buffer, a medida do Z invertido
-        // quando o jogo nao diz. Sem eles nao e calculado nem alocado (~430 MB em 4K com a rede em 2160).
-        const bool comMovAgora = buffer && (PrecisaMovimento() || !qb.profInvertidaConhecida);
-        comMov = comMovAgora;
-        if (comMov)
-        {
-            fluxo.Garante(gpu.dev.Get(), fed.w, fed.h, !buffer && !repJogo);
-            if (fedAnt.w != fed.w || fedAnt.h != fed.h)
-            {
-                fedAnt.Cria(gpu.dev.Get(), fed.w, fed.h, DXGI_FORMAT_R16G16B16A16_FLOAT, L"alimentado anterior", false);
-                fedAntValido = false;
-            }
-        }
-        if (comMov && buffer)
-        {
-            // captura de buffer: o movimento e a profundidade do proprio jogo (exatos), no lugar do fluxo optico
-            Fluxo::Camera cam;
-            cam.corW = float(q.w);
-            cam.corH = float(q.h);
-            cam.perto = qb.perto;
-            cam.longe = qb.longe;
-            cam.fovY = fovYJogo = qb.fovY;
-            cam.invertida = invertidaUsada;
-            cam.infinita = qb.profInfinita;
-            cam.reset = qb.reset;
-            cam.jitterX = qb.jitterX;
-            cam.jitterY = qb.jitterY;
-            fluxo.DoJogo(c, desc, gpu.dev.Get(), *qb.mov, *qb.prof, cam);
-            temMov = true;
-        }
-        else if (comMov && repJogo)
-        {
-            // reproducao de uma gravacao da captura de buffer: o movimento (pixels da rede) e a distancia radial gravados
-            Fluxo::Camera cam;
-            cam.corW = float(repMov.w);
-            cam.corH = float(repMov.h);
-            cam.perto = 1.f; // repProf = 1 / distancia: Dist devolve a distancia gravada (ja radial: sem FOV)
-            cam.invertida = cam.infinita = true;
-            fluxo.DoJogo(c, desc, gpu.dev.Get(), repMov, repProf, cam);
-            temMov = true;
-        }
-        else if (comMov)
-        {
-            temMov = false;
-            movDenoise = false;
-        }
-        movDenoise = movDenoise || temMov;
         if (temMov && fedAntValido)
             fluxo.Estatisticas(c, desc, gpu.dev.Get(), fed, fedAnt);
         // A rede ve este quadro e responde nele mesmo, como a NVIDIA roda o DLSS 5: a rede dentro do quadro, a edicao do
         // proprio quadro, nada trazido de quadros velhos (todo rastro vinha de trazer a edicao de quadros atras, por mais
-        // que o movimento fosse exato). Na captura de video o quadro vai para a tela depois da rede; na de buffer o jogo
-        // espera a edicao.
+        // que o movimento fosse exato). O quadro vai para a tela depois da rede.
         const bool podeRede = redeOk && rede.Pronta() && cfg.modo != 1;
         // (com os slots da rede cheios -- VRAM cheia -- nada e enviado)
         bool envia = podeRede && !rede.Ocupada();
         if (envia)
         {
-            const bool faraPrepara = movDenoise && cfg.dnAtivo && (cfg.modo == 0 || cfg.modo == 2 || cfg.modo == 5);
-            if (captApi && fa.Prof() && HistoricoRede() && (!faraPrepara || !cfg.dnRegenProf))
-            {
-                rayRegen.AmostraProf(c, desc, gpu.dev.Get(), *fa.Prof());
-                float cobertura;
-                if (rayRegen.PegaCobertura(cobertura))
-                    fa.AvaliaProf(cobertura);
-            }
             AjustaProfundidade(temMov);
             CopiaParaRede(c, temMov);
-            if (faraPrepara)
-            {
-                EntradaRayRegen e;
-                e.mov = &fluxo.Movimento();
-                e.salto = quadroDnEdicao + 1 != quadros || (buffer && qb.reset); // quadro sem resposta da rede, ou corte de cena
-                if (buffer)
-                {
-                    // o original do jogo, nao o da rede (pixel mais proximo, para o historico dela)
-                    e.tanY = dlss5ov::TanMeioFov(fovYJogo);
-                    e.perto = qb.perto;
-                    e.longe = qb.longe;
-                    e.infinita = qb.profInfinita;
-                    e.invertidaConhecida = true;
-                    e.invertida = invertidaUsada;
-                    if (cfg.dnRegenProf)
-                    {
-                        e.dist = qb.prof;
-                        e.distCrua = true;
-                        e.mov = qb.mov;
-                        e.jitterX = qb.jitterX;
-                        e.jitterY = qb.jitterY;
-                        e.escMovX = float(orig.w) / float(q.w);
-                        e.escMovY = float(orig.h) / float(q.h);
-                    }
-                }
-                else if (cfg.dnRegenProf)
-                {
-                    e.dist = captApi ? fa.Prof() : fluxo.DistanciaAtual();
-                    e.distCrua = captApi;
-                }
-                rayRegen.Prepara(c, desc, gpu, orig, e);
-                float cobertura;
-                if (rayRegen.PegaCobertura(cobertura) && captApi)
-                    fa.AvaliaProf(cobertura);
-            }
         }
-        if (captApi && fa.Prof())
-            fa.Prof()->Para(c, D3D12_RESOURCE_STATE_COMMON);
         Ck(c->Close(), "close0");
         ID3D12CommandList* l0[] = {c};
         gpu.fila->ExecuteCommandLists(1, l0);
         if (envia)
         {
-            if (buffer)
-                quadroJogoEnvio = qb.n;
             if (rede.Envia(gpu.cerca.Get(), gpu.Sinaliza(), ParamsDaRede()))
             {
                 MarcaEnvio();
-                const bool esperaAssincrona = !imagem && !reproducao && (buffer ? !esperaAtiva : atraso < 0);
+                const bool esperaAssincrona = !imagem && !reproducao && atraso < 0;
                 if (esperaAssincrona)
                 {
                     chegou = rede.Chegou();
                     if (!chegou)
                     {
-                        qbPendente = qb;
-                        quadroApiPendente = quadroApi;
-                        quadroApi = 0;
                         qPendente = q;
                         t0Pendente = t0;
                         pendenteComMov = comMov;
                         pendenteTemMov = temMov;
-                        pendenteMovDenoise = movDenoise;
                         redePendente = true;
                         return false;
                     }
@@ -2145,34 +1304,13 @@ RWTexture2D<float4> saida : register(u0);
         tp.intensidade = cfg.ngx.intensidade;
         // resposta de um quadro anterior a um corte de cena e da cena velha: descartada
         const bool usa = chegou && !velha && cfg.modo != 1 && redeOk && quadroEnvio >= quadroCorte;
-        // a edicao no espaco comprimido (Crua) so para quem a le: a exibicao "saida crua", a gravacao e o dump
-        const bool comCrua = cfg.modo == 5 || gravando > 0 || gravaEm > 0 || !dumpPasta.empty();
-        if (comCrua)
-            temporal.GaranteCrua(gpu.dev.Get());
         Tex* edicao = ultimaEdicao =
-            usa ? temporal.Edicao(c, desc, gpu.dev.Get(), orig, rede.Entrada(), rede.Resposta(), tp, comCrua) : nullptr;
-        dnBruta = edicao; // a edicao deste quadro antes do denoise
+            usa ? temporal.Edicao(c, desc, gpu.dev.Get(), orig, rede.Entrada(), rede.Resposta(), tp) : nullptr;
         if (usa)
         {
-            if (cfg.modo == 5)
-            {
-                // Exibicao "saida crua": o quadro desta resposta, ao lado da edicao crua dela (fica nos quadros sem
-                // resposta)
-                if (origCrua.w != orig.w || origCrua.h != orig.h)
-                    origCrua.Cria(gpu.dev.Get(), orig.w, orig.h, orig.fmt, L"quadro da saida crua", false);
-                const auto antes = orig.estado;
-                orig.Para(c, D3D12_RESOURCE_STATE_COPY_SOURCE);
-                origCrua.Para(c, D3D12_RESOURCE_STATE_COPY_DEST);
-                c->CopyResource(origCrua.r.Get(), orig.r.Get());
-                orig.Para(c, antes);
-                origCrua.Para(c, SRV);
-                origCruaValida = true;
-            }
             // de volta ao estado em que a fila da rede pega
             rede.Entrada().Para(c, D3D12_RESOURCE_STATE_COMMON);
             rede.Resposta().Para(c, D3D12_RESOURCE_STATE_COMMON);
-            if (cfg.dnAtivo && (cfg.modo == 0 || cfg.modo == 2 || cfg.modo == 5))
-                edicao = ultimaEdicao = DenoiseEdicao(c, edicao, movDenoise);
         }
         // gradacao do Model B/C (constantes do kernel da NVIDIA), escalada pelo tom local
         const float tg = std::clamp(cfg.ngx.tomLocal, 0.f, 2.f);
@@ -2182,11 +1320,6 @@ RWTexture2D<float4> saida : register(u0);
         else if (cfg.ngx.modelo == 2)
             kSat = -0.15f * tg;
         const bool grada = cfg.ngx.gradacao && cfg.ngx.modelo > 0;
-        // Exibicao "saida crua": a ultima resposta e o quadro dela, no tamanho atual da rede
-        const bool crua = cfg.modo == 5 && origCruaValida && origCrua.w == fed.w && origCrua.h == fed.h &&
-                          temporal.Crua().w == fed.w && temporal.Crua().h == fed.h;
-        if (crua)
-            temporal.Crua().Para(c, SRV);
         saida.Para(c, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         struct
         {
@@ -2197,17 +1330,13 @@ RWTexture2D<float4> saida : register(u0);
             UINT usaEdicao;
             UINT hdr;
             float escala, kExp, kCon, kSat;
-            UINT grada, filmica, pad1;
-            float preLuz, preSombra, preLimiar, preLimiarSombra, preCor;
-            UINT pad2, pad3, pad4;
+            UINT grada, pad0, pad1;
             float satMatiz[6], luzMatiz[6];
-            UINT usaMatiz, temCrua, luz, padA1;
+            UINT usaMatiz, luz, alfaFora;
         } kc{inteiro.w,      inteiro.h,      fed.w, fed.h, edicao ? std::clamp(cfg.forca, 0.f, 2.f) : 0.f, (UINT)cfg.modo, cfg.divisao,
              edicao ? 1u : 0u, hdr ? 1u : 0u, escalaUsada, kExp, kCon, kSat, grada ? 1u : 0u,
-             pontePassada == 3 ? 1u : 0u, (hdr && pontePassada == 1) ? 1u : 0u, cfg.preLuz, cfg.preSombra, cfg.preLimiar, cfg.preLimiarSombra, cfg.preCor,
-             0, 0, 0, {}, {}, cfg.matiz.Ativa() ? 1u : 0u, (cfg.modo == 5 && crua) ? 1u : 0u,
-             LuzNaTela(cfg.temporal.luz), formatos.alfaFora ? 1u : 0u};
-        static_assert(sizeof(kc) == 40 * 4, "constantes: o mesmo layout do cbuffer do CSCompoe");
+             0u, 0u, {}, {}, cfg.matiz.Ativa() ? 1u : 0u, 0u, formatos.alfaFora ? 1u : 0u};
+        static_assert(sizeof(kc) == 31 * 4, "constantes: o mesmo layout do cbuffer do CSCompoe");
         for (int i = 0; i < 6; ++i)
         {
             kc.satMatiz[i] = std::clamp(cfg.matiz.sat[i], -1.f, 1.f);
@@ -2219,52 +1348,8 @@ RWTexture2D<float4> saida : register(u0);
                      {{inteiro.r.Get(), formatos.inteiroSrv},
                       vazio,
                       edicao ? Par{edicao->r.Get(), edicao->fmt} : vazio,
-                      temMov ? Par{fluxo.Movimento().r.Get(), fluxo.Movimento().fmt} : vazio,
-                      crua ? Par{origCrua.r.Get(), origCrua.fmt} : vazio,
-                      crua ? Par{temporal.Crua().r.Get(), temporal.Crua().fmt} : vazio,
                       formatos.alfaFora ? Par{inteiroA.r.Get(), inteiroA.fmt} : vazio},
                      {{saida.r.Get(), saida.fmt}}, &kc, (saida.w + 7) / 8, (saida.h + 7) / 8);
-        if (cfg.dnAtivo && edicao && dnBruta)
-        {
-            if (cfg.dnVista > 0)
-                VistaDenoise(c);
-            else if (CasEfetivo() > 0.f)
-                CasNaSaida(c);
-        }
-        // captura de buffer: a edicao (C(saida) - C(cor do jogo)) vai para o slot que o jogo soma no quadro seguinte
-        Tex* edJogo = (buffer && usa) ? fb.EdicaoLivre() : nullptr;
-        if (edJogo)
-        {
-            saida.Para(c, SRV);
-            qb.cor->Para(c, SRV);
-            qb.prof->Para(c, SRV);
-            edJogo->Para(c, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            struct
-            {
-                UINT w, h, profW, profH;
-                float perto, longe;
-                UINT invertida, infinita;
-                float tanY, aspecto;
-                UINT luz, cod;
-            } ke{saida.w, saida.h, qb.prof->w, qb.prof->h, qb.perto, qb.longe, invertidaUsada ? 1u : 0u,
-                 qb.profInfinita ? 1u : 0u, dlss5ov::TanMeioFov(qb.fovY), float(saida.w) / float(saida.h),
-                 (UINT)std::clamp(cfg.temporal.luz, 0, 2),
-                 edJogo->fmt == DXGI_FORMAT_R10G10B10A2_UNORM ? 1u : edJogo->fmt == DXGI_FORMAT_R8G8B8A8_SNORM ? 2u : 0u};
-            Tex* edAlfa = fb.EdicaoAlfaLivre();
-            if (edAlfa)
-                edAlfa->Para(c, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            pExporta.Roda(c, desc, gpu.dev.Get(),
-                          {{qb.cor->r.Get(), qb.cor->fmt}, {saida.r.Get(), saida.fmt}, {qb.prof->r.Get(), qb.prof->fmt}},
-                          {{edJogo->r.Get(), edJogo->fmt},
-                           edAlfa ? std::pair<ID3D12Resource*, DXGI_FORMAT>{edAlfa->r.Get(), edAlfa->fmt}
-                                  : std::pair<ID3D12Resource*, DXGI_FORMAT>{edJogo->r.Get(), edJogo->fmt}},
-                          &ke, (saida.w + 7) / 8, (saida.h + 7) / 8);
-            edJogo->Para(c, D3D12_RESOURCE_STATE_COMMON);
-            if (edAlfa)
-                edAlfa->Para(c, D3D12_RESOURCE_STATE_COMMON);
-            qb.cor->Para(c, D3D12_RESOURCE_STATE_COMMON);
-            qb.prof->Para(c, D3D12_RESOURCE_STATE_COMMON);
-        }
         saida.Para(c, D3D12_RESOURCE_STATE_COPY_SOURCE);
         if (!dumpPasta.empty() && !(quadrosTeste > 0 && quadros + 1 >= (UINT64)quadrosTeste))
         {
@@ -2273,9 +1358,9 @@ RWTexture2D<float4> saida : register(u0);
         }
         ID3D12Resource* bb = ov.Buffer();
         RECT rv{};
-        const bool visivel = !retomouPendente || imagem || buffer || (!IsIconic(Alvo()) && Captura::RetanguloCliente(Alvo(), rv));
-        const bool apresenta = !imagem && !buffer && visivel && bb && ov.Largura() == saida.w && ov.Altura() == saida.h;
-        if (!imagem && !buffer && !visivel)
+        const bool visivel = !retomouPendente || imagem || (!IsIconic(Alvo()) && Captura::RetanguloCliente(Alvo(), rv));
+        const bool apresenta = !imagem && visivel && bb && ov.Largura() == saida.w && ov.Altura() == saida.h;
+        if (!imagem && !visivel)
             ov.Mostra(false);
         if (apresenta)
         {
@@ -2289,7 +1374,7 @@ RWTexture2D<float4> saida : register(u0);
             ultimoTemMov = temMov; // o ultimo quadro do dump: fedAnt guarda o anterior
             fedAntValido = false;
         }
-        else if (fedAnt.r && (temMov || cfg.movimento || !dumpPasta.empty()))
+        else if (fedAnt.r && (temMov || !dumpPasta.empty()))
         {
             // so quem le: as estatisticas do movimento no proximo quadro e o dump (antes copiava com o movimento desligado, sem leitor)
             fed.Para(c, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -2303,8 +1388,6 @@ RWTexture2D<float4> saida : register(u0);
         Ck(c->Close(), "close1");
         ID3D12CommandList* l1[] = {c};
         gpu.fila->ExecuteCommandLists(1, l1);
-        if (edJogo)
-            fb.Publica(buffer ? quadroJogoEnvio : qb.n, cfg.temporal.luz);
         const UINT64 fim = gpu.Sinaliza();
         if (apresenta)
         {
@@ -2313,16 +1396,7 @@ RWTexture2D<float4> saida : register(u0);
         }
         gpu.EsperaValor(fim);
         VigiaMemoria();
-        if (buffer)
-            fb.Consumido(qb.n);
-        if (captApi)
-        {
-            fa.Consumido(quadroApi);
-            quadroApi = 0;
-        }
         estat = temMov ? fluxo.LeEstatisticas() : Fluxo::Estat{};
-        if (!comCrua && temporal.Crua().r)
-            temporal.SoltaCrua();
         if (!comMov && fedAnt.r)
         {
             // o movimento deixou de ser usado (historico desligado, saiu da exibicao "Movimento", fim da gravacao): a
@@ -2391,18 +1465,10 @@ RWTexture2D<float4> saida : register(u0);
     }
     // ---- rede na fila propria ----
     int atraso = -1;         // -1 ao vivo; 0 imagem e reproducao (testes: o jogo nao espera a edicao, nada e pulado)
-    Tex origCrua;            // Exibicao "saida crua": o quadro da ultima resposta
-    bool origCruaValida = false;
-    bool esperaAtiva = false;
-    uint32_t prazoAtivo = 130;
-    double redeMsMedio = 0.0;
-    UINT64 quadroJogoEnvio = 0;
     bool redePendente = false;
-    FonteBuffer::Quadro qbPendente{};
-    uint64_t quadroApiPendente = 0;
     Captura::Quadro qPendente{};
     std::chrono::steady_clock::time_point t0Pendente;
-    bool pendenteComMov = false, pendenteTemMov = false, pendenteMovDenoise = false;
+    bool pendenteComMov = false, pendenteTemMov = false;
     bool RedePendente() const { return redePendente; }
     void SoltaPendente(bool esperaGpu = false)
     {
@@ -2412,13 +1478,6 @@ RWTexture2D<float4> saida : register(u0);
         {
             if (rede.Chegou() || (esperaGpu && rede.EsperaChegar(200)))
                 rede.Descarta();
-        }
-        if (buffer && fb.Aberta())
-            fb.Consumido(qbPendente.n);
-        if (captApi && quadroApiPendente)
-        {
-            fa.Consumido(quadroApiPendente);
-            quadroApi = quadroApiPendente = 0;
         }
         redePendente = false;
     }
@@ -2453,34 +1512,25 @@ RWTexture2D<float4> saida : register(u0);
             else
                 modo = 0; // sem movimento (modo imagem): parado
         }
-        Tex* z = Exata() ? fluxo.DistanciaAtual() : (captApi ? fa.Prof() : nullptr);
-        const UINT temDist = Exata() ? 1u : (z ? 2u : 0u);
         Tex& gm = rede.GuiaMov();
         Tex& gp = rede.GuiaProf();
         const auto antesF = fonte ? fonte->estado : D3D12_RESOURCE_STATE_COMMON;
-        const auto antesZ = z ? z->estado : D3D12_RESOURCE_STATE_COMMON;
         const auto antesFed = fed.estado;
         if (fonte)
             fonte->Para(c, SRV);
-        if (z)
-            z->Para(c, SRV);
-        fed.Para(c, SRV); // no lugar das fontes que faltam (o shader nao as le)
+        fed.Para(c, SRV); // no lugar da fonte que falta (o shader nao a le)
         gm.Para(c, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         gp.Para(c, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        const UINT k[8] = {gm.w, gm.h, modo, temDist, z ? z->w : 0u, z ? z->h : 0u,
-                           (captApi && !Exata()) ? (rayRegen.Invertida() ? 1u : 0u) : 1u, 0u};
-        pGuias.Roda(c, desc, gpu.dev.Get(), {{fonte ? fonte->r.Get() : fed.r.Get(), fonte ? fonte->fmt : fed.fmt},
-                                             {z ? z->r.Get() : fed.r.Get(), z ? z->fmt : fed.fmt}},
+        const UINT k[4] = {gm.w, gm.h, modo, 0u};
+        pGuias.Roda(c, desc, gpu.dev.Get(), {{fonte ? fonte->r.Get() : fed.r.Get(), fonte ? fonte->fmt : fed.fmt}},
                     {{gm.r.Get(), gm.fmt}, {gp.r.Get(), gp.fmt}}, k, (gm.w + 7) / 8, (gm.h + 7) / 8);
         gm.Para(c, D3D12_RESOURCE_STATE_COMMON); // a fila da rede pega daqui
         gp.Para(c, D3D12_RESOURCE_STATE_COMMON);
         if (fonte)
             fonte->Para(c, antesF);
-        if (z)
-            z->Para(c, antesZ);
         fed.Para(c, antesFed);
         // o movimento vai sempre, tambem no modo 2 (NaN em tudo: o runtime descarta o historico em vez de usa-lo parado)
-        rede.UsaGuias(true, z != nullptr);
+        rede.UsaGuias(true, false);
     }
     void MarcaEnvio()
     {
@@ -2497,10 +1547,6 @@ RWTexture2D<float4> saida : register(u0);
         somaAtrasoQ += double(quadros - quadroEnvio);
         somaAtrasoMs += atrasoMs;
         ++chegadas;
-        if (chegadas == 2)
-            redeMsMedio = atrasoMs;
-        else if (chegadas > 2)
-            redeMsMedio = redeMsMedio > 0.0 ? redeMsMedio * 0.90 + atrasoMs * 0.10 : atrasoMs;
         rede.Aposenta();
         const Tex& r = rede.Resposta();
         if (quadrosComRede == 0)
@@ -2578,12 +1624,6 @@ RWTexture2D<float4> saida : register(u0);
         EstadoPainel e;
         e.placa = gpu.nome;
         e.redeOk = redeSolta || (redeOk && rede.Pronta());
-        e.dnAmpAuto = rayRegen.AmpAuto();
-        e.dnCasAuto = rayRegen.CasAuto();
-        for (int i = 0; i < 6; ++i)
-            e.dnPadrao[i] = rayRegen.Padrao(i); // solta pelo desligar nao e falha: volta ao ligar
-        e.fonte = cfg.fonte;
-        e.estadoBuffer = estadoBuffer;
         if (Ligado())
         {
             wchar_t t[256] = {};
@@ -2594,22 +1634,13 @@ RWTexture2D<float4> saida : register(u0);
             e.redeW = fed.w;
             e.redeH = fed.h;
             e.msMedio = msMedio;
-            // na captura de buffer os do jogo (o modulo conta); na de video os processados pela rede e os que vao a tela
-            // com os quadros gerados (Ritmo 2-4)
-            e.fps = buffer && fb.FpsJogo() > 0 ? fb.FpsJogo() : fps;
+            e.fps = fps; // os quadros processados pela rede
             e.fracaoRede = fracaoRede;
-            e.alturaSessao = sessao.alturaRede;
-            e.pequenaSessao = sessao.redePequena;
-            e.passesSessao = sessao.passes;
-            e.completaSessao = sessao.redeCompleta;
         }
         e.memoria = memoriaTexto;
         e.historicoRede.clear();
         if (temporalSessao == 1)
-            e.historicoRede = rede.TemGuias() ? (Exata() ? "Em uso: com o movimento e a profundidade do jogo."
-                                                         : (captApi && fa.Prof())
-                                                               ? "Em uso: com o movimento do fluxo óptico e a profundidade do jogo."
-                                                               : "Em uso: com o movimento do fluxo óptico.")
+            e.historicoRede = rede.TemGuias() ? "Em uso: com o movimento do fluxo óptico."
                                               : "Ligado, mas o runtime não tem LmxxfNrSetHistoryGuides: o histórico fica "
                                                 "parado (sem movimento). Recompile o runtime deste branch.";
         if (cfg.ModoHistorico() != temporalSessao)
@@ -2629,11 +1660,7 @@ RWTexture2D<float4> saida : register(u0);
         e.perfilAlterado = configArq.empty() && cfg.Texto() != textoSalvo;
         e.perfilExiste = !perfilJogo.empty() && Existe(PerfilArq(perfilJogo));
         e.historicoAtivo = temporalSessao == 1;
-        e.avisoPastaJogo = avisoPastaJogo;
-        e.formatoAgora = Ligado() ? TextoFormatos() : std::string();
         e.exeEscolhido = exeEscolhido.empty() ? std::string() : Utf8(exeEscolhido.substr(exeEscolhido.find_last_of(L"\\/") + 1));
-        e.camadaVulkan = camadaVulkan;
-        painel.DefineMouseJogo(buffer && fb.Conectada() && fb.JogoVivo() ? fb.Cab() : nullptr);
         const AcoesPainel a = painel.Quadro(cfg, e);
         // perfis (na ordem: salvar antes de carregar, para o "salvar e carregar")
         if (a.perfilSalvar)
@@ -2656,14 +1683,14 @@ RWTexture2D<float4> saida : register(u0);
             DefineExeEscolhido(a.exeNovo);
         if (a.exeEsquecer)
             DefineExeEscolhido(L"");
-        if (a.camadaMudou)
-            DefineCamada(a.camadaValor);
         if (a.ligar)
             Liga(a.ligar);
         if (a.desligar)
             Desliga();
+        if (a.mexeu)
+            reprocessaAte = GetTickCount64() + 600; // a rede responde em quadros seguintes: segura a repeticao um pouco
         if (a.aplicaRede && Ligado())
-            IniciaSessao(); // o tamanho, a rede e os passes do painel valem ja
+            IniciaSessao(); // o tamanho e a rede do painel valem ja
 
         if (a.zeraHistorico)
         {
@@ -2674,19 +1701,12 @@ RWTexture2D<float4> saida : register(u0);
             ov.OcultaDeGravacoes(cfg.ocultaDeGravacoes);
         if (a.sair)
             PostQuitMessage(0);
-        // trocou o Modo de Rede com o jogo ligado: religa na mesma janela pela outra fonte
-        if (Ligado() && cfg.fonte != fonteLigada)
-        {
-            HWND h = Alvo();
-            Desliga();
-            Liga(h);
-        }
     }
 
     // grava uma textura crua (bpp bytes por pixel) para conferencia
     // ---- gravacao (Ctrl+Shift+G): os proximos quadros em bruto, no tamanho da rede, para analise fora do jogo ----
-    // Por quadro: original (RGBA16F), edicao crua da rede (RGBA16F; so vale nos quadros com rede), edicao exibida
-    // (RGBA16F), movimento (RG16F, pixels ate o quadro anterior) e confianca (R16F). meta.jsonl diz quais quadros tiveram
+    // Por quadro: original (RGBA16F), edicao exibida (RGBA16F; so vale nos quadros com rede), movimento (RG16F, pixels
+    // ate o quadro anterior) e confianca (R16F). meta.jsonl diz quais quadros tiveram
     // rede; config.json e o config em uso. Escrita numa thread; ~6 GB no maximo por gravacao.
     int gravando = 0, gravados = 0;
     std::wstring pastaGravacao;
@@ -2702,7 +1722,7 @@ RWTexture2D<float4> saida : register(u0);
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
         UINT64 total = 0;
     };
-    Leitura leituras[6];
+    Leitura leituras[4];
 
     void IniciaGravacao()
     {
@@ -2711,7 +1731,7 @@ RWTexture2D<float4> saida : register(u0);
             Log("gravacao", gravando > 0 ? "ja gravando" : "nada para gravar (ligue o overlay no jogo)");
             return;
         }
-        const double porQuadro = double(fed.w) * fed.h * (8 + 8 + 8 + 4 + 2 + (Exata() ? 4 : 0));
+        const double porQuadro = double(fed.w) * fed.h * (8 + 8 + 4 + 2);
         gravando = std::clamp(int(6e9 / porQuadro), 8, 240);
         gravados = 0;
         SYSTEMTIME st;
@@ -2726,10 +1746,9 @@ RWTexture2D<float4> saida : register(u0);
         if (metaGravacao)
             fprintf(metaGravacao,
                     "{\"rede_w\":%u,\"rede_h\":%u,\"janela_w\":%u,\"janela_h\":%u,\"hdr\":%d,\"escala\":%.4f,"
-                    "\"arquivos\":{\"orig\":\"RGBA16F\",\"crua\":\"RGBA16F\",\"edicao\":\"RGBA16F\",\"mov\":\"RG16F\","
-                    "\"conf\":\"R16F\"%s},\"quadros\":%d}\n",
-                    fed.w, fed.h, inteiro.w, inteiro.h, hdr ? 1 : 0, escalaUsada,
-                    Exata() ? ",\"dist\":\"R32F\"" : "", gravando);
+                    "\"arquivos\":{\"orig\":\"RGBA16F\",\"edicao\":\"RGBA16F\",\"mov\":\"RG16F\","
+                    "\"conf\":\"R16F\"},\"quadros\":%d}\n",
+                    fed.w, fed.h, inteiro.w, inteiro.h, hdr ? 1 : 0, escalaUsada, gravando);
         if (!escritor.joinable())
             escritor = std::thread([this] {
                 for (;;)
@@ -2753,22 +1772,6 @@ RWTexture2D<float4> saida : register(u0);
                     }
                 }
             });
-        // captura de buffer: o modulo do jogo grava a cor antes e depois da edicao na mesma pasta -- o pedido e um arquivo
-        // em %TEMP% com o pid do jogo
-        if (buffer && pidBuffer)
-        {
-            wchar_t tmp[MAX_PATH], arq[MAX_PATH + 40];
-            GetTempPathW(MAX_PATH, tmp);
-            swprintf(arq, MAX_PATH + 40, L"%sDLSS5Ov.despejo.%lu", tmp, (unsigned long)pidBuffer);
-            FILE* f = nullptr;
-            _wfopen_s(&f, arq, L"wb");
-            if (f)
-            {
-                const std::string u = Utf8(pastaGravacao);
-                fwrite(u.data(), 1, u.size(), f);
-                fclose(f);
-            }
-        }
         MessageBeep(MB_OK);
         Log("gravacao", Fmt("gravando %d quadros (rede %ux%u) em %s", gravando, fed.w, fed.h, Utf8(pastaGravacao).c_str()));
     }
@@ -2776,15 +1779,11 @@ RWTexture2D<float4> saida : register(u0);
     // copia as texturas do quadro (GPU ja ociosa) e entrega os bytes a thread de escrita
     void GravaQuadro(bool comRede, bool comMov, Tex* edicaoExibida)
     {
-        // captura de buffer: a distancia radial do jogo (R32F) para medir oclusao e rastro fora do jogo
-        Tex* zt = Exata() ? fluxo.DistanciaAtual() : nullptr;
-        Tex* tex[6] = {&orig, &temporal.Crua(), edicaoExibida ? edicaoExibida : &temporal.Crua(), &fluxo.Movimento(),
-                       &fluxo.Confianca(), zt ? zt : &fluxo.Confianca()};
-        const UINT bpp[6] = {8, 8, 8, 4, 2, 4};
-        const wchar_t* nomes[6] = {L"orig", L"crua", L"edicao", L"mov", L"conf", L"dist"};
-        std::vector<int> quais = {0, 1, 2, 3, 4};
-        if (zt)
-            quais.push_back(5);
+        // sem edicao exibida o orig serve so de textura para a copia: o arquivo da edicao sai zerado
+        Tex* tex[4] = {&orig, edicaoExibida ? edicaoExibida : &orig, &fluxo.Movimento(), &fluxo.Confianca()};
+        const UINT bpp[4] = {8, 8, 4, 2};
+        const wchar_t* nomes[4] = {L"orig", L"edicao", L"mov", L"conf"};
+        const std::vector<int> quais = {0, 1, 2, 3};
         Ck(al[0]->Reset(), "reset");
         Ck(cl[0]->Reset(al[0].Get(), nullptr), "list");
         for (const int i : quais)
@@ -2825,9 +1824,8 @@ RWTexture2D<float4> saida : register(u0);
         {
             Leitura& L = leituras[i];
             std::vector<unsigned char> b(size_t(tex[i]->w) * tex[i]->h * bpp[i]);
-            // sem edicao exibida (antes da 1a resposta, depois de um corte de cena) a "edicao" gravada e zero; antes
-            // gravava a ultima crua, e as ferramentas mostravam na analise uma edicao velha que nao estava na tela
-            if (i != 2 || edicaoExibida)
+            // sem edicao exibida (antes da 1a resposta, depois de um corte de cena) a "edicao" gravada e zero
+            if (i != 1 || edicaoExibida)
             {
                 unsigned char* p = nullptr;
                 L.rb->Map(0, nullptr, (void**)&p);
@@ -2845,8 +1843,8 @@ RWTexture2D<float4> saida : register(u0);
             cvEscrita.notify_all();
         }
         if (metaGravacao)
-            fprintf(metaGravacao, "{\"q\":%d,\"jogo\":%llu,\"rede\":%d,\"mov\":%d,\"t_ms\":%.3f}\n", gravados,
-                    (unsigned long long)quadroJogo, comRede ? 1 : 0, comMov ? 1 : 0,
+            fprintf(metaGravacao, "{\"q\":%d,\"rede\":%d,\"mov\":%d,\"t_ms\":%.3f}\n", gravados,
+                    comRede ? 1 : 0, comMov ? 1 : 0,
                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count());
         ++gravados;
         if (--gravando == 0)
@@ -2873,6 +1871,8 @@ RWTexture2D<float4> saida : register(u0);
 
     void GravaTex(Tex& t, const std::wstring& arq, UINT bpp)
     {
+        if (!t.r)
+            return; // textura que esta sessao nao criou (ex.: o quadro anterior sem historico)
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
         UINT64 total = 0;
         const auto d = t.r->GetDesc();
@@ -2957,8 +1957,6 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
             app.hdrSintetico = float(_wtof(argv[++i]));
         else if (!wcscmp(argv[i], L"--troca-rede"))
             app.trocaRedeNoQuadro = _wtoi(argv[++i]);
-        else if (!wcscmp(argv[i], L"--cicla-formato"))
-            app.ciclaFormato = _wtoi(argv[++i]);
         else if (!wcscmp(argv[i], L"--alterna"))
             app.alternaAltura = _wtoi(argv[++i]);
         else if (!wcscmp(argv[i], L"--pula"))
@@ -3094,8 +2092,15 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
                 {
                     app.GravaTex(app.orig, app.dumpPasta + L"\\orig.f16", 8);
                     app.GravaTex(app.fed, app.dumpPasta + L"\\proxy.f16", 8);
+                    app.GravaTex(app.saida, app.dumpPasta + L"\\saida.rgba", app.hdr ? 8 : 4);
                     if (app.ultimaEdicao)
                         app.GravaTex(*app.ultimaEdicao, app.dumpPasta + L"\\edicao.f16", 8);
+                    if (Tex& rr = const_cast<Tex&>(app.rede.Resposta()); rr.r)
+                    {
+                        const UINT bppR = rr.fmt == DXGI_FORMAT_R32G32B32A32_FLOAT ? 16 : rr.fmt == DXGI_FORMAT_R16G16B16A16_FLOAT ? 8 : 4;
+                        app.GravaTex(rr, app.dumpPasta + L"\\resposta_rede.bin", bppR);
+                        Log("dump", Fmt("resposta_rede.bin %ux%u formato %d bpp %u", rr.w, rr.h, (int)rr.fmt, bppR));
+                    }
                 }
                 Log("imagem", app.rede.Status());
             }
@@ -3117,7 +2122,6 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
         atalhos[i] = teclasTeste ? UINT(VK_F5 + i) : teclas[i];
         RegisterHotKey(nullptr, i + 1, mods, atalhos[i]);
     }
-    app.painel.DefineAtalhos(atalhos); // com o painel aberto as teclas nao chegam ao RegisterHotKey
     // excecao sem tratamento: a queda sai no registro, nao so como 0xc0000409 no Windows
     std::set_terminate([] {
         try
@@ -3137,8 +2141,6 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
         abort();
     });
     app.LeExeEscolhido();
-    app.LeCamada();
-    app.AplicaCamada(app.camadaVulkan); // tambem tira o registro que sobrou de uma queda
     if (!alvoTitulo.empty())
     {
         Busca b{alvoTitulo};
@@ -3172,7 +2174,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
                     }
                     break;
                 case 2:
-                    app.cfg.modo = (app.cfg.modo + 1) % 6;
+                    app.cfg.modo = (app.cfg.modo + 1) % 4;
                     Log("app", Fmt("modo %d", app.cfg.modo));
                     break;
                 case 3:
@@ -3237,10 +2239,9 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
         // voltava por cima de qualquer janela e parecia que o Alt+Tab e o minimizar nao funcionavam)
         const bool foco = !app.Ligado() || app.quadrosTeste > 0 || ignoraFoco || app.JogoEmFoco();
         app.painel.DefineAutoOculto(app.Ligado() && !foco);
-        app.AplicaTetoDoJogo();
         {
             static auto ultimaOrdem = clk::now();
-            if ((app.cap.Ativa() || app.captApi) && foco && clk::now() - ultimaOrdem >= std::chrono::milliseconds(250))
+            if (app.cap.Ativa() && foco && clk::now() - ultimaOrdem >= std::chrono::milliseconds(250))
             {
                 ultimaOrdem = clk::now();
                 app.ov.Ordena(app.painel.Janela());
@@ -3259,6 +2260,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
                 {
                     Log("erro", std::string("painel: ") + e.what());
                 }
+                // maquina de entrada: com o painel aberto o overlay segura os cliques fora dele; um clique fora fecha
+                app.ov.CapturaEntrada(app.painel.CapturaEntrada() && app.ov.Visivel());
+                if (app.ov.PegaCliqueFora())
+                    app.painel.CliqueFora();
             }
         }
         // --cicla: o liga/desliga do Ctrl+Shift+D no alvo, com a memoria do processo a cada troca (VRAM local, video na RAM, RAM
@@ -3323,7 +2328,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
         }
         else
         {
-            HANDLE ev = app.buffer ? app.fb.Evento() : app.captApi ? app.fa.Evento() : app.cap.EventoQuadro();
+            HANDLE ev = app.cap.EventoQuadro();
             MsgWaitForMultipleObjects(ev ? 1 : 0, ev ? &ev : nullptr, FALSE, 16, QS_ALLINPUT);
         }
         if (app.cfg.fpsMax > 0 && !estavaPendente)
@@ -3347,18 +2352,14 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
                     if (!app.dumpPasta.empty())
                     {
                         app.GravaTex(app.fed, app.dumpPasta + L"\\fed_atual.f16", 8);
-                        if (app.rayRegen.saida.r)
-                        {
-                            app.GravaTex(app.rayRegen.sinal, app.dumpPasta + L"\\rr_sinal.f16", 8);
-                            app.GravaTex(app.rayRegen.saida, app.dumpPasta + L"\\rr_saida.f16", 8);
-                            app.GravaTex(app.rayRegen.movZ, app.dumpPasta + L"\\rr_mov.f16", 8);
-                            if (app.rayRegen.depura.r)
-                                app.GravaTex(app.rayRegen.depura, app.dumpPasta + L"\\rr_depura.f16", 8);
-                            app.GravaTex(app.rayRegen.albedo, app.dumpPasta + L"\\rr_albedo.rgba", 4);
-                            app.GravaTex(app.rayRegen.prof, app.dumpPasta + L"\\rr_prof.r32", 4);
-                            app.GravaTex(app.rayRegen.normais, app.dumpPasta + L"\\rr_normais.rgb10", 4);
-                        }
                         app.GravaTex(app.fedAnt, app.dumpPasta + L"\\fed_anterior.f16", 8);
+                        // a saida crua do runtime para a entrada fed_atual (paridade do treino em ferramentas\treina_fp8_rocm.py)
+                        if (Tex& rr = const_cast<Tex&>(app.rede.Resposta()); rr.r)
+                        {
+                            const UINT bppR = rr.fmt == DXGI_FORMAT_R32G32B32A32_FLOAT ? 16 : rr.fmt == DXGI_FORMAT_R16G16B16A16_FLOAT ? 8 : 4;
+                            app.GravaTex(rr, app.dumpPasta + L"\\resposta_rede.bin", bppR);
+                            Log("dump", Fmt("resposta_rede.bin %ux%u formato %d bpp %u", rr.w, rr.h, (int)rr.fmt, bppR));
+                        }
                         app.GravaTex(app.saida, app.dumpPasta + L"\\saida_atual.rgba", app.hdr ? 8 : 4);
                         app.GravaTex(app.saidaAnt, app.dumpPasta + L"\\saida_anterior.rgba", app.hdr ? 8 : 4);
                         if (app.ultimoTemMov)
@@ -3366,10 +2367,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
                         if (app.ultimoTemMov)
                             app.GravaTex(app.fluxo.Confianca(), app.dumpPasta + L"\\confianca.f16", 2);
                         if (app.ultimaEdicao)
-                        {
                             app.GravaTex(*app.ultimaEdicao, app.dumpPasta + L"\\edicao_estavel.f16", 8);
-                            app.GravaTex(app.temporal.Crua(), app.dumpPasta + L"\\edicao_crua.f16", 8);
-                        }
                     }
                     break;
                 }

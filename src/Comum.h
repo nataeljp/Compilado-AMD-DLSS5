@@ -95,6 +95,11 @@ void Barreira(ID3D12GraphicsCommandList* c, ID3D12Resource* r, D3D12_RESOURCE_ST
 // o monitor da janela esta com HDR ligado? `escalaSdr` = branco SDR do Windows em unidades scRGB (1,0 = 80 nits)
 bool MonitorHdr(Gpu& g, HWND janela, float& escalaSdr);
 
+// caminho completo do executavel do processo ("" sem acesso)
+std::wstring ExeDoProcesso(DWORD pid);
+// um processo (menos `exceto`) rodando este executavel; 0 = nenhum
+DWORD ProcessoDoExe(const std::wstring& exe, DWORD exceto);
+
 // passe compute: raiz = constantes (b0, ate ~60 dwords: a raiz inteira cabe em 64) + tabela de SRVs (t0..) + tabela de UAVs (u0..) +
 // amostrador linear clamp (s0)
 // espera todos os passes criados ate aqui; relanca o primeiro erro de compilacao

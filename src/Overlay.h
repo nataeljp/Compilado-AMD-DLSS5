@@ -18,11 +18,12 @@ class Overlay
     // bw, bh: quadro de outro tamanho que o retangulo (back buffer do jogo): o compositor estica
     void Posiciona(const RECT& r, bool hdr, UINT bw = 0, UINT bh = 0);
     void Mostra(bool sim);
-    // devolve a VRAM da swapchain (captura de buffer: nao apresenta nada aqui); Posiciona recria
-    void SoltaSwapchain();
     // ordem das janelas: o overlay logo acima do jogo e abaixo de `acima` (o painel), os dois "sempre no topo".
     // Jogos que se poem no topo ao ganhar foco passariam por cima do overlay; por isso e reafirmado de tempos em tempos.
     void Ordena(HWND acima);
+    // estado Painel da maquina de entrada: segura os cliques fora do painel (true) ou deixa tudo passar ao jogo (false)
+    void CapturaEntrada(bool sim);
+    bool PegaCliqueFora();
     bool Visivel() const { return visivel; }
     HWND Janela() const { return hwnd; }
 

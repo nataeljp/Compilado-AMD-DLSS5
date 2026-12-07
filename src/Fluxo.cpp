@@ -1,6 +1,5 @@
 #include "Fluxo.h"
 #include "ShadersFluxo.h"
-#include "buffer/Protocolo.h"
 #include <algorithm>
 
 namespace ov {
@@ -40,9 +39,6 @@ void Fluxo::Cria(ID3D12Device* d)
     pEstat.Cria(d, hlsl::Estatisticas, "CSEstatisticas", 4, 1, 8, "fluxo estatisticas");
     pGradiente.Cria(d, hlsl::Gradiente, "CSGradiente", 1, 1, 8, "fluxo gradiente");
     pRefina.Cria(d, hlsl::Refina, "CSRefina", 4, 1, 8, "fluxo refina");
-    pDoJogo.Cria(d, hlsl::DoJogo, "CSDoJogo", 2, 4, 20, "movimento do jogo");
-    pLimpaRecon.Cria(d, hlsl::LimpaRecon, "CSLimpaRecon", 0, 1, 2, "profundidade reconstruida (zera)");
-    pConfJogo.Cria(d, hlsl::ConfJogo, "CSConfJogo", 4, 1, 4, "confianca do jogo");
     auto buf = [&](D3D12_HEAP_TYPE t, D3D12_RESOURCE_STATES e, D3D12_RESOURCE_FLAGS f, ComPtr<ID3D12Resource>& r) {
         D3D12_HEAP_PROPERTIES hp{};
         hp.Type = t;
@@ -115,37 +111,27 @@ void Fluxo::Libera()
         campoVolta[n].Solta();
         tmpVolta[n].Solta();
     }
-    for (Tex* t : {&rascunho, &modeloIda, &modeloVolta, &mov, &movBruto, &movVolta, &conf, &recon})
+    for (Tex* t : {&rascunho, &modeloIda, &modeloVolta, &mov, &movBruto, &movVolta, &conf})
         t->Solta();
     for (int q = 0; q < 2; ++q)
     {
         lumaCheia[q].Solta();
         gradCheia[q].Solta();
-        z[q].Solta();
     }
     w = h = 0;
     niveis = 0;
-    zValido = temAnterior = false;
+    temAnterior = false;
 }
 
-void Fluxo::Garante(ID3D12Device* d, UINT w_, UINT h_, bool piramide)
+void Fluxo::Garante(ID3D12Device* d, UINT w_, UINT h_)
 {
-    if (w_ == w && h_ == h && piramide == comPiramide)
+    if (w_ == w && h_ == h)
         return;
     Libera();
     w = w_;
     h = h_;
-    comPiramide = piramide;
     mov.Cria(d, w, h, DXGI_FORMAT_R16G16_FLOAT, L"movimento");
     conf.Cria(d, w, h, DXGI_FORMAT_R16_FLOAT, L"confianca do movimento");
-    if (!piramide)
-    {
-        // captura de buffer (e reproducao dela): o movimento e a profundidade do jogo, sem o fluxo optico
-        for (auto& t : z)
-            t.Cria(d, w, h, DXGI_FORMAT_R32_FLOAT, L"distancia da camera (jogo)");
-        recon.Cria(d, w, h, DXGI_FORMAT_R32_UINT, L"profundidade reconstruida do quadro anterior");
-        return;
-    }
     UINT lw = std::max(1u, w / 2), lh = std::max(1u, h / 2);
     for (UINT n = 0; n < kMaxNiveis; ++n)
     {
@@ -302,97 +288,6 @@ bool Fluxo::Calcula(ID3D12GraphicsCommandList* c, Descritores& desc, ID3D12Devic
                     &k, (w + 7) / 8, (h + 7) / 8);
     conf.Para(c, SRV);
     return true;
-}
-
-void Fluxo::DoJogo(ID3D12GraphicsCommandList* c, Descritores& desc, ID3D12Device* d, Tex& movJogo, Tex& profJogo,
-                   const Camera& cam)
-{
-    const UINT a = zAtual, p = zAtual ^ 1;
-    if (cam.reset)
-        zValido = false;
-    movJogo.Para(c, SRV);
-    profJogo.Para(c, SRV);
-    z[p].Para(c, SRV);
-    mov.Para(c, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    conf.Para(c, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    z[a].Para(c, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    if (!bufInv)
-    {
-        auto buf = [&](D3D12_HEAP_TYPE t, D3D12_RESOURCE_STATES e, D3D12_RESOURCE_FLAGS f, ComPtr<ID3D12Resource>& r) {
-            D3D12_HEAP_PROPERTIES hp{};
-            hp.Type = t;
-            D3D12_RESOURCE_DESC rd{};
-            rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-            rd.Width = 256;
-            rd.Height = rd.DepthOrArraySize = rd.MipLevels = 1;
-            rd.SampleDesc.Count = 1;
-            rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-            rd.Flags = f;
-            Ck(d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, e, nullptr, IID_PPV_ARGS(&r)), "buffer(inversao)");
-        };
-        buf(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, bufInv);
-        buf(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_NONE, bufInvLeitura);
-    }
-    Barreira(c, bufInv.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
-    c->CopyBufferRegion(bufInv.Get(), 0, bufZero.Get(), 0, 16);
-    Barreira(c, bufInv.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    struct
-    {
-        UINT w, h, movW, movH, profW, profH, temAnt, invertida;
-        float corW, corH, perto, longe;
-        UINT infinita;
-        float tanY, aspecto;
-        UINT pad2;
-        float jitU, jitV;
-        UINT pad3, pad4;
-    } k{w, h, movJogo.w, movJogo.h, profJogo.w, profJogo.h, zValido ? 1u : 0u, cam.invertida ? 1u : 0u,
-        cam.corW, cam.corH, cam.perto, cam.longe, cam.infinita ? 1u : 0u, dlss5ov::TanMeioFov(cam.fovY),
-        cam.corH > 0.f ? cam.corW / cam.corH : 0.f, 0, cam.jitterX / float(profJogo.w), cam.jitterY / float(profJogo.h), 0, 0};
-    // profundidade reconstruida: zera, cada ponto deste quadro espalha a distancia (DoJogo) e a confianca compara
-    const UINT kr[2] = {w, h};
-    recon.Para(c, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    pLimpaRecon.Roda(c, desc, d, {}, {{recon.r.Get(), recon.fmt}}, kr, (w + 7) / 8, (h + 7) / 8);
-    recon.Para(c, D3D12_RESOURCE_STATE_UNORDERED_ACCESS); // barreira UAV: zerada antes do InterlockedMin
-    pDoJogo.Roda(c, desc, d, {{movJogo.r.Get(), movJogo.fmt}, {profJogo.r.Get(), profJogo.fmt}},
-                 {{mov.r.Get(), mov.fmt}, {z[a].r.Get(), z[a].fmt}, {bufInv.Get(), DXGI_FORMAT_UNKNOWN},
-                  {recon.r.Get(), recon.fmt}},
-                 &k, (w + 7) / 8, (h + 7) / 8);
-    Barreira(c, bufInv.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    c->CopyBufferRegion(bufInvLeitura.Get(), 0, bufInv.Get(), 0, 8);
-    Barreira(c, bufInv.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
-    invGravada = true;
-    mov.Para(c, SRV);
-    z[a].Para(c, SRV);
-    recon.Para(c, SRV);
-    const UINT kc[4] = {w, h, zValido ? 1u : 0u, 0};
-    pConfJogo.Roda(c, desc, d,
-                   {{mov.r.Get(), mov.fmt}, {z[a].r.Get(), z[a].fmt}, {z[p].r.Get(), z[p].fmt}, {recon.r.Get(), recon.fmt}},
-                   {{conf.r.Get(), conf.fmt}}, kc, (w + 7) / 8, (h + 7) / 8);
-    conf.Para(c, SRV);
-    // de volta ao COMMON: as texturas do jogo sao compartilhadas entre processos
-    movJogo.Para(c, D3D12_RESOURCE_STATE_COMMON);
-    profJogo.Para(c, D3D12_RESOURCE_STATE_COMMON);
-    zAtual = p;
-    zValido = true;
-    temAnterior = false; // o fluxo optico recomeca se voltar para a captura de video
-}
-
-bool Fluxo::InvertidaMedida()
-{
-    if (invGravada && bufInvLeitura)
-    {
-        invGravada = false;
-        uint32_t* v = nullptr;
-        D3D12_RANGE r{0, 8};
-        if (SUCCEEDED(bufInvLeitura->Map(0, &r, (void**)&v)))
-        {
-            if (v[1] > 64)
-                invMedida = v[0] * 2 > v[1];
-            D3D12_RANGE nada{0, 0};
-            bufInvLeitura->Unmap(0, &nada);
-        }
-    }
-    return invMedida;
 }
 
 } // namespace ov

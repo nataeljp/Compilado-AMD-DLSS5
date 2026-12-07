@@ -21,10 +21,9 @@ $libs = 'd3d12.lib d3d11.lib dxgi.lib dcomp.lib d3dcompiler.lib dwmapi.lib windo
 # icone do exe e das janelas ("NR" em fundo vermelho): recursos\DLSS5Overlay.rc -> obj\DLSS5Overlay.res
 cmd /c "`"$vs`" >nul 2>nul & rc /nologo /fo `"$raiz\obj\DLSS5Overlay.res`" `"$raiz\recursos\DLSS5Overlay.rc`"" 2>&1 | Where-Object { $_ -match 'error' }
 if ($LASTEXITCODE -ne 0) { "rc falhou"; exit 1 }
+# regra do dono: overlay aberto nunca trava o build -- mata pela arvore antes de linkar (so o overlay, nunca o jogo)
+Get-Process DLSS5Overlay, DLSS5Overlay_teste -ErrorAction SilentlyContinue | ForEach-Object { taskkill /PID $_.Id /T /F | Out-Null }
 $cl = "cl $flags /Fo`"$raiz\obj\\`" /Fe`"$Saida`" $fontes $objsImgui `"$raiz\obj\DLSS5Overlay.res`" /link /SUBSYSTEM:WINDOWS $libs"
 cmd /c "`"$vs`" >nul 2>nul & $cl" 2>&1 | Tee-Object -FilePath "$raiz\obj\build.log" | Where-Object { $_ -match 'error|warning C4[0-9]{3}' } | Select-Object -First 60
 if ($LASTEXITCODE -ne 0) { "build falhou ($LASTEXITCODE)"; exit 1 }
-try {
-    Copy-Item "$raiz\externo\fidelityfx_sdk_240\signedbin\amd_fidelityfx_loader_dx12.dll", "$raiz\externo\fidelityfx_sdk_240\signedbin\amd_fidelityfx_denoiser_dx12.dll" (Split-Path $Saida) -Force -ErrorAction SilentlyContinue
-} catch {}
 "ok: $Saida"

@@ -1,6 +1,9 @@
-#include "buffer/Vram.h"
+#include "Vram.h"
 #include "Comum.h"
+#include <psapi.h>
+#include <tlhelp32.h>
 #include <algorithm>
+#include <cwctype>
 #include <cstdarg>
 #include <chrono>
 #include <map>
@@ -665,6 +668,39 @@ void Passe::Roda(ID3D12GraphicsCommandList* c, Descritores& desc, ID3D12Device* 
     if (nUav)
         c->SetComputeRootDescriptorTable(ip++, desc.Gpu_(base + nSrv));
     c->Dispatch(gx, gy, 1);
+}
+
+std::wstring ExeDoProcesso(DWORD pid)
+{
+    std::wstring exe;
+    if (HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid))
+    {
+        wchar_t b[MAX_PATH];
+        DWORD n = MAX_PATH;
+        if (QueryFullProcessImageNameW(p, 0, b, &n))
+            exe.assign(b, n);
+        CloseHandle(p);
+    }
+    return exe;
+}
+
+DWORD ProcessoDoExe(const std::wstring& exe, DWORD exceto)
+{
+    auto minusculo = [](std::wstring s) {
+        std::transform(s.begin(), s.end(), s.begin(), [](wchar_t c) { return wchar_t(std::towlower(c)); });
+        return s;
+    };
+    const std::wstring alvo = minusculo(exe), nome = alvo.substr(alvo.find_last_of(L"\\/") + 1);
+    DWORD achou = 0;
+    HANDLE s = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (s == INVALID_HANDLE_VALUE)
+        return 0;
+    PROCESSENTRY32W e{sizeof e};
+    for (BOOL ok = Process32FirstW(s, &e); ok && !achou; ok = Process32NextW(s, &e))
+        if (e.th32ProcessID != exceto && minusculo(e.szExeFile) == nome && minusculo(ExeDoProcesso(e.th32ProcessID)) == alvo)
+            achou = e.th32ProcessID;
+    CloseHandle(s);
+    return achou;
 }
 
 } // namespace ov
