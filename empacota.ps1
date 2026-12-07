@@ -10,7 +10,7 @@ Copy-Item "$raiz\bin\DLSS5Overlay.exe" $pasta
 Copy-Item "$raiz\README.md" $pasta
 Copy-Item "$raiz\licencas" "$pasta\licencas" -Recurse
 # runtime sem logs nem caches (as variantes e a pasta montada da rede pequena sao refeitas pelo programa)
-robocopy "$raiz\bin\runtime" "$pasta\runtime" /E /XF *.log /XD nr_variantes native-game-tiled-assets-pequena logs shader-cache /NFL /NDL /NJH /NJS /NP | Out-Null
+robocopy "$raiz\bin\runtime" "$pasta\runtime" /E /XF *.log /XD nr_variantes native-game-tiled-assets-pequena native-game-tiled-assets-orig native-game-tiled-assets-treinado treino_ckpt logs shader-cache /NFL /NDL /NJH /NJS /NP | Out-Null
 # robocopy: 0-7 = sucesso (1 = copiou arquivos), 8+ = falha
 if ($LASTEXITCODE -ge 8) { "robocopy falhou ($LASTEXITCODE)"; exit 1 }
 $global:LASTEXITCODE = 0
